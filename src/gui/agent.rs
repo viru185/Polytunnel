@@ -379,6 +379,7 @@ struct Agent {
     prefs: Prefs,
     prefs_seen: Option<SystemTime>,
     /// The tray icon's GUID (notifications are sent to it).
+    #[cfg_attr(not(windows), allow(dead_code))]
     guid: u128,
     /// The tray icon's window was destroyed (an installer closing Polytunnel does that): the
     /// icon is gone, so this process ends and a fresh tray can start.
