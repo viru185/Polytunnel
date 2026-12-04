@@ -43,7 +43,9 @@ const POLL_UNREACHABLE: Duration = Duration::from_secs(10);
 /// The kill switch is asked about once every this many status polls.
 const KILLSWITCH_EVERY: u32 = 4;
 
-/// The window's size by default and at least, in points.
+/// The window's size, in points. It is fixed (resizing an OpenGL window on Windows can't keep
+/// up with the mouse); a screen too short for it gets a shorter window, down to the minimum
+/// height, and the pages scroll.
 const WINDOW_SIZE: [f32; 2] = [380.0, 680.0];
 const WINDOW_MIN: [f32; 2] = [340.0, 520.0];
 
@@ -93,30 +95,30 @@ pub fn run_window_with(connect: Option<String>) -> i32 {
         width: 48,
         height: 48,
     };
+    // The monitor it opens on: where it was, else the main one (its corner is at 0, 0).
+    let at = place.map_or((0.0, 0.0), |p| (p.x * p.scale, p.y * p.scale));
+    let (height, place) = prefs::fit(
+        WINDOW_SIZE[1],
+        WINDOW_MIN[1],
+        prefs::work_area_at(at.0, at.1),
+        place,
+    );
+    let size = [WINDOW_SIZE[0], height];
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(TITLE)
         .with_app_id("polytunnel")
         .with_icon(icon)
-        .with_inner_size(WINDOW_SIZE)
-        .with_min_inner_size(WINDOW_MIN)
+        .with_inner_size(size)
+        .with_min_inner_size(size)
+        .with_max_inner_size(size)
+        .with_resizable(false)
         .with_maximize_button(false);
     if let Some(place) = place {
-        viewport = viewport
-            .with_inner_size([place.width, place.height])
-            .with_position([place.x, place.y]);
+        viewport = viewport.with_position([place.x, place.y]);
     }
     let options = eframe::NativeOptions {
         viewport,
         centered: place.is_none(),
-        // With vsync, every frame waits for the screen, and eframe draws each resize step twice
-        // on Windows, so the content trails the window's edge at half the screen's rate. Without
-        // it (as Alacritty does), Windows' compositor still shows whole frames. Frames are only
-        // drawn when something changes; the spinner, the one lasting animation, asks for at most
-        // 60 a second.
-        glow_options: eframe::egui_glow::GlowConfiguration {
-            vsync: false,
-            ..Default::default()
-        },
         ..Default::default()
     };
     let result = eframe::run_native(

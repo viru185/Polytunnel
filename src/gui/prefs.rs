@@ -116,6 +116,91 @@ pub fn placement(place: WindowPlace, screens: ScreenRect, min: (f32, f32)) -> Op
     })
 }
 
+/// A monitor's work area (the screen without the taskbar): its top and bottom in pixels, and
+/// its scale (pixels per point).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WorkArea {
+    pub top: f32,
+    pub bottom: f32,
+    pub scale: f32,
+}
+
+/// Room for the window's title bar and borders, in points.
+const FRAME: f32 = 40.0;
+
+/// The fixed-size window's height: `design`, or less on a screen too short for it (a 1080p
+/// laptop at 150% has about 650 points between the title bar and the taskbar), never below
+/// `min`. And the remembered place, moved up when the window would reach under the taskbar.
+pub fn fit(
+    design: f32,
+    min: f32,
+    work: Option<WorkArea>,
+    place: Option<WindowPlace>,
+) -> (f32, Option<WindowPlace>) {
+    let Some(work) = work.filter(|w| w.scale > 0.0 && w.bottom > w.top) else {
+        return (design, place);
+    };
+    let height = ((work.bottom - work.top) / work.scale - FRAME).clamp(min, design);
+    let outer = (height + FRAME) * work.scale;
+    let place = place.map(|p| {
+        if p.y * p.scale + outer > work.bottom {
+            let y = (work.bottom - outer).max(work.top);
+            WindowPlace {
+                y: y / p.scale,
+                ..p
+            }
+        } else {
+            p
+        }
+    });
+    (height, place)
+}
+
+/// The work area of the monitor at `(x, y)` (pixels), or of the main monitor.
+#[cfg(windows)]
+pub fn work_area_at(x: f32, y: f32) -> Option<WorkArea> {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
+    };
+    use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    // SAFETY: the monitor handle is checked before use and `info` is a zeroed MONITORINFO
+    // with its size set, as GetMonitorInfoW requires.
+    unsafe {
+        let point = POINT {
+            x: x as i32,
+            y: y as i32,
+        };
+        let monitor = MonitorFromPoint(point, MONITOR_DEFAULTTOPRIMARY);
+        if monitor.is_null() {
+            return None;
+        }
+        let mut info: MONITORINFO = std::mem::zeroed();
+        info.cbSize = size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(monitor, &mut info) == 0 {
+            return None;
+        }
+        let (mut dpi_x, mut dpi_y) = (0, 0);
+        let scale = if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) == 0
+            && dpi_y > 0
+        {
+            dpi_y as f32 / 96.0
+        } else {
+            1.0
+        };
+        Some(WorkArea {
+            top: info.rcWork.top as f32,
+            bottom: info.rcWork.bottom as f32,
+            scale,
+        })
+    }
+}
+
+#[cfg(not(windows))]
+pub fn work_area_at(_x: f32, _y: f32) -> Option<WorkArea> {
+    None
+}
+
 /// The desktop spanning every monitor, in pixels.
 #[cfg(windows)]
 pub fn screens() -> Option<ScreenRect> {
@@ -207,5 +292,40 @@ mod tests {
             ..place
         };
         assert_eq!(placement(nan, screens, (340.0, 520.0)), None);
+    }
+
+    #[test]
+    fn the_fixed_window_fits_the_screen() {
+        let work = |bottom: f32, scale: f32| {
+            Some(WorkArea {
+                top: 0.0,
+                bottom,
+                scale,
+            })
+        };
+        // 1080p at 100%, taskbar 48: the design height.
+        assert_eq!(fit(680.0, 520.0, work(1032.0, 1.0), None).0, 680.0);
+        // 1080p at 150%, taskbar 72 pixels: 672 points of work area, so shorter.
+        assert_eq!(fit(680.0, 520.0, work(1008.0, 1.5), None).0, 632.0);
+        // Never below the minimum; unknown screens get the design height.
+        assert_eq!(fit(680.0, 520.0, work(500.0, 1.0), None).0, 520.0);
+        assert_eq!(fit(680.0, 520.0, None, None).0, 680.0);
+        // A remembered place low on the screen moves up so the window ends above the taskbar.
+        let low = WindowPlace {
+            x: 100.0,
+            y: 500.0,
+            width: 380.0,
+            height: 520.0,
+            scale: 1.0,
+        };
+        let (height, place) = fit(680.0, 520.0, work(1032.0, 1.0), Some(low));
+        let place = place.unwrap();
+        assert_eq!((place.x, place.y), (100.0, 1032.0 - height - 40.0));
+        // One that fits stays where it was.
+        let high = WindowPlace { y: 100.0, ..low };
+        assert_eq!(
+            fit(680.0, 520.0, work(1032.0, 1.0), Some(high)).1,
+            Some(high)
+        );
     }
 }
