@@ -185,16 +185,18 @@ mod window {
         let on_ipc = event_loop.create_proxy();
         let mut context =
             WebContext::new(data_folder(args.local_proxy).unwrap_or_else(|e| fail(&e)));
-        let mut builder = WebViewBuilder::new_with_web_context(&mut context);
+        let builder = WebViewBuilder::new_with_web_context(&mut context);
         #[cfg(windows)]
-        if args.local_proxy {
+        let builder = if args.local_proxy {
             let address = super::proxy::start(443)
                 .unwrap_or_else(|e| fail(&format!("cannot start the sign-in proxy: {e}")));
-            builder = builder.with_proxy_config(wry::ProxyConfig::Http(wry::ProxyEndpoint {
+            builder.with_proxy_config(wry::ProxyConfig::Http(wry::ProxyEndpoint {
                 host: address.ip().to_string(),
                 port: address.port().to_string(),
-            }));
-        }
+            }))
+        } else {
+            builder
+        };
         let builder = builder
             .with_initialization_script(PAGE_SCRIPT)
             .with_navigation_handler(move |url| {
