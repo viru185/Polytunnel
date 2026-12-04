@@ -534,6 +534,16 @@ struct App {
     /// it.
     load_error: Option<String>,
     selected: Option<String>,
+    /// Home's "Find a profile" text (shown with more than a few profiles; cleared when leaving Home).
+    profile_filter: String,
+    /// Home: scroll to this offset on the next frame (debug builds: `POLYTUNNEL_SCROLL`).
+    home_scroll: Option<f32>,
+    /// Home: scroll back to the top (smoothly) on the next frame.
+    home_to_top: bool,
+    /// Where Home's profile list started last frame, from the top of the page.
+    home_list_top: Option<f32>,
+    /// Home's pinned bar is showing.
+    home_bar: bool,
     editor: Option<Editor>,
     /// The form as it was opened, to notice unsaved changes.
     editor_initial: Option<Editor>,
@@ -766,6 +776,11 @@ impl App {
             profiles,
             load_error,
             selected,
+            profile_filter: String::new(),
+            home_scroll: debug_scroll(),
+            home_to_top: false,
+            home_list_top: None,
+            home_bar: false,
             editor: None,
             editor_initial: None,
             status: None,
@@ -845,6 +860,9 @@ impl App {
 
     /// Opens `page` over the current one.
     fn go(&mut self, page: Page) {
+        if self.pages.len() == 1 {
+            self.profile_filter.clear();
+        }
         if self.page() != &page {
             self.pages.push(page);
         }
@@ -1589,6 +1607,14 @@ fn debug_state() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// Debug builds: Home opens scrolled this far (`POLYTUNNEL_SCROLL`, in points), for screenshots.
+fn debug_scroll() -> Option<f32> {
+    if !cfg!(debug_assertions) {
+        return None;
+    }
+    std::env::var("POLYTUNNEL_SCROLL").ok()?.parse().ok()
+}
+
 fn debug_appearance() -> Option<prefs::Appearance> {
     if !cfg!(debug_assertions) {
         return None;
@@ -1600,9 +1626,21 @@ fn debug_appearance() -> Option<prefs::Appearance> {
     }
 }
 
-/// Made-up profiles for screenshots (example addresses only).
+/// Made-up profiles for screenshots (example addresses only); `POLYTUNNEL_SAMPLE=many` adds six
+/// more, to show a long list.
 fn sample_profiles() -> Profiles {
-    let text = r#"
+    sample_profiles_from(std::env::var("POLYTUNNEL_SAMPLE").as_deref() == Ok("many"))
+}
+
+fn sample_profiles_from(many: bool) -> Profiles {
+    let mut text = String::from(SAMPLE_PROFILES);
+    if many {
+        text.push_str(MORE_SAMPLE_PROFILES);
+    }
+    Profiles::parse(&text).unwrap_or_default()
+}
+
+const SAMPLE_PROFILES: &str = r#"
 [profile.Work]
 type = "global-protect"
 portal = "vpn.example.com"
@@ -1622,8 +1660,33 @@ username = "a.user"
 type = "global-protect"
 portal = "branch.example.org"
 "#;
-    Profiles::parse(text).unwrap_or_default()
-}
+
+const MORE_SAMPLE_PROFILES: &str = r#"
+[profile."Austin lab"]
+type = "fortinet-ipsec"
+server = "198.51.100.21"
+
+[profile."Berlin office"]
+type = "fortinet-ssl"
+server = "de.example.net"
+
+[profile.Chicago]
+type = "global-protect"
+portal = "chi.example.com"
+
+[profile."Customer A"]
+type = "fortinet-ssl"
+server = "vpn.example.org"
+backup-servers = ["vpn2.example.org"]
+
+[profile.London]
+type = "global-protect"
+portal = "uk.example.com"
+
+[profile.Singapore]
+type = "global-protect"
+portal = "sg.example.com"
+"#;
 
 impl App {
     /// Debug builds: shows a made-up connection state.
@@ -2191,6 +2254,11 @@ mod tests {
         for name in ["Work", "Office", "Lab", "Branch"] {
             assert!(profiles.get(name).is_some(), "{name}");
         }
+    }
+
+    #[test]
+    fn many_screenshot_profiles_parse() {
+        assert_eq!(sample_profiles_from(true).profiles.len(), 10);
     }
 
     #[test]

@@ -1525,6 +1525,90 @@ impl<'a> Field<'a> {
     }
 }
 
+/// A search box: a magnifier, the text, and a clear button once something is typed; Esc
+/// clears it too.
+pub fn search_field(ui: &mut Ui, value: &mut String, hint: &str, id: Id) -> Response {
+    let p = pal(ui);
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 36.0), Sense::hover());
+    let bg = ui.painter().add(Shape::Noop);
+    icons::paint(
+        ui.painter(),
+        Rect::from_center_size(pos2(rect.left() + 22.0, rect.center().y), vec2(16.0, 16.0)),
+        Icon::Search,
+        p.text2,
+    );
+    let clear_w = if value.is_empty() { 0.0 } else { 32.0 };
+    let edit_rect = Rect::from_min_max(
+        pos2(rect.left() + 40.0, rect.top() + 1.0),
+        pos2(rect.right() - 8.0 - clear_w, rect.bottom() - 1.0),
+    );
+    let response = place(ui, egui::UiBuilder::new().max_rect(edit_rect), |ui| {
+        ui.add_sized(
+            edit_rect.size(),
+            TextEdit::singleline(value)
+                .id(id)
+                .frame(Frame::NONE)
+                .hint_text(egui::RichText::new(hint).color(p.text3))
+                .font(theme::regular(14.0))
+                .text_color(p.text)
+                .align(Align2::LEFT_CENTER)
+                .margin(Margin::ZERO)
+                .desired_width(edit_rect.width()),
+        )
+    })
+    .inner;
+    if (response.has_focus() || response.lost_focus())
+        && ui.input(|i| i.key_pressed(egui::Key::Escape))
+    {
+        value.clear();
+    }
+    if !value.is_empty() {
+        let clear = Rect::from_min_size(
+            pos2(rect.right() - 36.0, rect.top() + 2.0),
+            vec2(32.0, 32.0),
+        );
+        let clear_response = ui.interact(clear, response.id.with("clear"), Sense::click());
+        if clear_response.hovered() {
+            ui.painter()
+                .rect_filled(clear, CornerRadius::same(6), p.hover);
+        }
+        icons::paint(
+            ui.painter(),
+            Rect::from_center_size(clear.center(), vec2(16.0, 16.0)),
+            Icon::Close,
+            p.text2,
+        );
+        if clear_response.on_hover_text("Clear").clicked() {
+            value.clear();
+        }
+    }
+    let bottom = if response.has_focus() {
+        Stroke::new(2.0, p.accent)
+    } else {
+        Stroke::new(1.0, p.control_line)
+    };
+    ui.painter().set(
+        bg,
+        Shape::Vec(vec![
+            Shape::rect_filled(rect, CornerRadius::same(8), p.surface2),
+            Shape::Rect(egui::epaint::RectShape::stroke(
+                rect,
+                CornerRadius::same(8),
+                Stroke::new(1.0, p.line_strong),
+                StrokeKind::Inside,
+            )),
+        ]),
+    );
+    ui.painter()
+        .with_clip_rect(Rect::from_min_max(
+            pos2(rect.left(), rect.bottom() - 4.0),
+            pos2(rect.right(), rect.bottom() + 1.0),
+        ))
+        .rect_stroke(rect, CornerRadius::same(8), bottom, StrokeKind::Inside);
+    response
+}
+
 // ---------------------------------------------------------------------------------------------
 // Home pieces
 

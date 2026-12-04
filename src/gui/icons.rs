@@ -49,6 +49,7 @@ pub enum Icon {
     Paste,
     Edit,
     Power,
+    Search,
 }
 
 /// One stroke of an icon, on the 20 × 20 grid.
@@ -337,6 +338,10 @@ pub fn parts(icon: Icon) -> Vec<Part> {
                 40,
             )),
         ],
+        Icon::Search => vec![
+            Part::Circle(p(8.8, 8.8), 5.3),
+            open(&[(12.7, 12.7), (16.7, 16.7)]),
+        ],
     }
 }
 
@@ -391,7 +396,7 @@ pub fn paint_width(painter: &Painter, rect: Rect, icon: Icon, color: Color32, wi
 mod tests {
     use super::*;
 
-    const ALL: [Icon; 35] = [
+    const ALL: [Icon; 36] = [
         Icon::Shield,
         Icon::ShieldCheck,
         Icon::Uac,
@@ -427,6 +432,7 @@ mod tests {
         Icon::Paste,
         Icon::Edit,
         Icon::Power,
+        Icon::Search,
     ];
 
     #[test]

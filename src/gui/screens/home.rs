@@ -5,8 +5,8 @@ use eframe::egui::{self, Align2, CornerRadius, Rect, Sense, Shadow, Ui, pos2, ve
 use polytunnel_core::ipc::{KillSwitchMode, KillSwitchSettings, Status};
 use polytunnel_core::profile::Profile;
 
-use super::body;
 use super::profiles::{GatewayMode, gateway_mode};
+use super::{body, body_at};
 use crate::connect;
 use crate::gui::icons::{self, Icon};
 use crate::gui::integrations::{self, Gateways};
@@ -125,6 +125,49 @@ fn tunnel_name(transport: &str) -> String {
     }
 }
 
+/// Does "Find a profile" text `needle` match a profile (its name or a server, any case)?
+fn found(needle: &str, name: &str, servers: &[String]) -> bool {
+    let needle = needle.trim().to_lowercase();
+    needle.is_empty()
+        || name.to_lowercase().contains(&needle)
+        || servers.iter().any(|s| s.to_lowercase().contains(&needle))
+}
+
+/// The pinned bar's status: a dot in the hero's colour, or its spinning arc while busy.
+fn status_dot(ui: &Ui, center: egui::Pos2, mood: Mood) {
+    let p = widgets::pal(ui);
+    let painter = ui.painter();
+    match mood {
+        Mood::Busy | Mood::WarnSpin => {
+            let (soft, strong) = if mood == Mood::Busy {
+                (p.accent_soft, p.accent)
+            } else {
+                (p.amber_soft, p.amber)
+            };
+            painter.circle_stroke(center, 7.0, egui::Stroke::new(2.0, soft));
+            let t = ui.input(|i| i.time) as f32;
+            let start = (t / 1.1).fract() * std::f32::consts::TAU;
+            painter.add(egui::Shape::line(
+                icons::arc(center, 7.0, start, std::f32::consts::TAU * 0.3, 16),
+                egui::Stroke::new(2.0, strong),
+            ));
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(16));
+        }
+        Mood::Cta | Mood::Off => {
+            painter.circle_stroke(center, 5.0, egui::Stroke::new(1.5, p.text3));
+        }
+        _ => {
+            let color = match mood {
+                Mood::Good => p.green,
+                Mood::Warn | Mood::Blocked => p.amber,
+                _ => p.red,
+            };
+            painter.circle_filled(center, 5.0, color);
+        }
+    }
+}
+
 /// The current profile's pill on its row, for `state`.
 fn row_pill(state: State) -> Option<(&'static str, Tone)> {
     match state {
@@ -140,8 +183,19 @@ fn row_pill(state: State) -> Option<(&'static str, Tone)> {
 }
 
 /// Things pressed on Home, done after drawing.
+/// Home shows "Find a profile" above the list with more profiles than this.
+const FIND_FROM: usize = 6;
+
+/// "Find a profile"'s id (Ctrl+F focuses it).
+const FIND_ID: &str = "home-find";
+
+/// The bar pinned under the header once the hero has scrolled away.
+const BAR_HEIGHT: f32 = 56.0;
+
 enum Do {
     Hero(Action),
+    /// Back to the top of Home (the pinned bar).
+    Top,
     Connect(String),
     Select(String),
     Go(Page),
@@ -238,12 +292,44 @@ impl App {
         if state == State::First {
             self.first_run(ui, &mut todo);
         } else {
-            body(ui, "home", |ui| {
-                self.hero(ui, state, &mut todo);
+            // Ctrl+F: to the top, into "Find a profile".
+            if self.profiles.profiles.len() > FIND_FROM
+                && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F))
+            {
+                self.home_scroll = Some(0.0);
+                ui.memory_mut(|m| m.request_focus(egui::Id::unique(FIND_ID)));
+            }
+            let to_top = std::mem::take(&mut self.home_to_top);
+            let mut word_bottom = 0.0;
+            let ((), scrolled) = body_at(ui, "home", self.home_scroll.take(), |ui| {
+                let top = ui.next_widget_position().y;
+                // How far down the page is scrolled, before anything changes it this frame.
+                let offset = (ui.clip_rect().top() - top).max(0.0);
+                if to_top {
+                    ui.scroll_to_rect(
+                        Rect::from_min_size(pos2(ui.max_rect().left(), top), vec2(1.0, 1.0)),
+                        Some(egui::Align::TOP),
+                    );
+                }
+                word_bottom = self.hero(ui, state, &mut todo) - top;
                 self.banner_slot(ui, state, &mut todo);
                 self.connection_card(ui, state, &mut todo);
+                // Scrolled down, the list stays where it is on the screen when what is above it
+                // grows or shrinks (a banner, the stats, the connecting steps), as browsers
+                // anchor scrolling: what was under the pointer doesn't slide away.
+                let list_top = ui.next_widget_position().y - top;
+                if let Some(before) = self.home_list_top
+                    && offset > 0.5
+                    && (list_top - before).abs() > 0.5
+                    && !to_top
+                {
+                    self.home_scroll = Some(offset + list_top - before);
+                    ui.ctx().request_discard("keep the profile list in place");
+                }
+                self.home_list_top = Some(list_top);
                 self.profile_list(ui, state, &mut todo);
             });
+            self.pinned_bar(ui, state, &scrolled, word_bottom, &mut todo);
         }
         let ctx = ui.ctx().clone();
         for action in todo {
@@ -394,7 +480,8 @@ impl App {
         });
     }
 
-    fn hero(&self, ui: &mut Ui, state: State, todo: &mut Vec<Do>) {
+    /// The big button, the state and the line under it; returns the bottom of the state word.
+    fn hero(&self, ui: &mut Ui, state: State, todo: &mut Vec<Do>) -> f32 {
         let p = widgets::pal(ui);
         let (mood, label, action, word) = hero_of(state);
         let current = self.current_profile();
@@ -451,6 +538,7 @@ impl App {
         } else {
             1.0
         };
+        let mut word_bottom = 0.0;
         ui.add_space(4.0);
         ui.vertical_centered(|ui| {
             let response = widgets::hero_button(ui, mood, label, light_on);
@@ -468,11 +556,14 @@ impl App {
                 todo.push(Do::Hero(action));
             }
             ui.add_space(12.0);
-            ui.label(
-                egui::RichText::new(word)
-                    .font(theme::semibold(26.0))
-                    .color(word_color),
-            );
+            word_bottom = ui
+                .label(
+                    egui::RichText::new(word)
+                        .font(theme::semibold(26.0))
+                        .color(word_color),
+                )
+                .rect
+                .bottom();
             if !line.is_empty() {
                 ui.add_space(4.0);
                 ui.add(
@@ -486,6 +577,7 @@ impl App {
             }
         });
         ui.add_space(16.0);
+        word_bottom
     }
 
     /// The connecting steps: gateway found, signing in, tunnel.
@@ -944,7 +1036,7 @@ impl App {
         }
     }
 
-    fn profile_list(&self, ui: &mut Ui, state: State, todo: &mut Vec<Do>) {
+    fn profile_list(&mut self, ui: &mut Ui, state: State, todo: &mut Vec<Do>) {
         let mut right = |ui: &mut Ui| {
             if widgets::icon_button(ui, Icon::Plus, "Add a profile", 32.0, None).clicked() {
                 todo.push(Do::AddProfile);
@@ -967,16 +1059,53 @@ impl App {
             );
             return;
         }
+        // A long list can be searched, by name or server.
+        if self.profiles.profiles.len() > FIND_FROM {
+            widgets::search_field(
+                ui,
+                &mut self.profile_filter,
+                "Find a profile",
+                egui::Id::unique(FIND_ID),
+            );
+            ui.add_space(8.0);
+        } else {
+            self.profile_filter.clear();
+        }
         let current = self.current_profile();
         let active = active_profile(&self.status).is_some() || self.worker.is_some();
-        // The current profile first, so it is always in view; the others alphabetically.
-        let mut names: Vec<String> = self.profiles.profiles.keys().cloned().collect();
-        if let Some(i) = current
-            .as_ref()
-            .and_then(|c| names.iter().position(|n| n == c))
-        {
-            let name = names.remove(i);
-            names.insert(0, name);
+        // Always in the same order (as in the tray menu): choosing or connecting moves nothing.
+        let needle = self.profile_filter.trim();
+        let names: Vec<String> = self
+            .profiles
+            .profiles
+            .iter()
+            .filter(|(name, profile)| found(needle, name, &integrations::servers(profile)))
+            .map(|(name, _)| name.clone())
+            .collect();
+        if names.is_empty() {
+            let p = widgets::pal(ui);
+            let mut clear = false;
+            widgets::card(ui, true, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(format!(
+                                "No profile name or server matches \u{201c}{}\u{201d}.",
+                                self.profile_filter.trim()
+                            ))
+                            .size(14.0)
+                            .color(p.text2),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(8.0);
+                    clear = widgets::link(ui, "Clear", true, None).clicked();
+                });
+            });
+            if clear {
+                self.profile_filter.clear();
+            }
+            return;
         }
         let count = names.len();
         widgets::card(ui, false, |ui| {
@@ -996,11 +1125,13 @@ impl App {
                     i == 0,
                     i + 1 == count,
                     |ui| {
-                        if is_current {
-                            if let Some((text, tone)) = row_pill(state) {
-                                widgets::pill(ui, text, tone);
-                            }
-                        } else if state != State::Service {
+                        let pill = row_pill(state).filter(|_| is_current);
+                        // The current profile keeps its Connect while nothing is happening: the
+                        // button under the pointer doesn't vanish when its row is chosen.
+                        let idle = matches!(state, State::Idle | State::Lockdown);
+                        if let Some((text, tone)) = pill {
+                            widgets::pill(ui, text, tone);
+                        } else if (!is_current || idle) && state != State::Service {
                             let busy = active
                                 && !matches!(state, State::Failed | State::Blocked | State::Idle);
                             let verb = if busy { "Switch" } else { "Connect" };
@@ -1024,6 +1155,186 @@ impl App {
         });
     }
 
+    /// Scrolled past the hero: a bar under the header with the state and the same action, so
+    /// connecting never needs scrolling back. It lies over the list (nothing moves), and its
+    /// left part goes back to the top.
+    fn pinned_bar(
+        &mut self,
+        ui: &mut Ui,
+        state: State,
+        scrolled: &super::Scrolled,
+        word_bottom: f32,
+        todo: &mut Vec<Do>,
+    ) {
+        // Shown once the state word has gone under the header; hidden again a little lower,
+        // so it doesn't flicker at the edge.
+        let show = if self.home_bar {
+            scrolled.offset > word_bottom - 16.0
+        } else {
+            scrolled.offset > word_bottom
+        };
+        self.home_bar = show && word_bottom > 0.0;
+        let t = ui
+            .ctx()
+            .animate_bool_with_time(egui::Id::unique("home-bar"), self.home_bar, 0.12);
+        if t <= 0.0 {
+            return;
+        }
+        let p = widgets::pal(ui);
+        let (mood, label, action, word) = hero_of(state);
+        let v = scrolled.viewport;
+        let rect = Rect::from_min_size(v.min, vec2(v.width(), BAR_HEIGHT));
+        let line = self.bar_line(state);
+        let word_color = match state {
+            State::Failed => p.red_text,
+            State::Blocked | State::Lockdown => p.amber_text,
+            State::Service => p.text2,
+            _ => p.text,
+        };
+        widgets::place(ui, egui::UiBuilder::new().max_rect(rect), |ui| {
+            ui.set_opacity(t);
+            let painter = ui.painter().clone();
+            let fill = if p.dark { p.surface } else { p.bg };
+            painter.add(
+                Shadow {
+                    offset: [0, 4],
+                    blur: 12,
+                    spread: 0,
+                    color: egui::Color32::from_black_alpha(if p.dark { 90 } else { 28 }),
+                }
+                .as_shape(rect, CornerRadius::ZERO),
+            );
+            painter.rect_filled(rect, CornerRadius::ZERO, fill);
+            painter.hline(
+                rect.x_range(),
+                rect.bottom() - 0.5,
+                egui::Stroke::new(1.0, p.line),
+            );
+            // The whole bar takes the pointer (the list under it doesn't); the button is on top.
+            let back = ui
+                .interact(rect, egui::Id::unique("home-bar-back"), Sense::click())
+                .on_hover_text("Back to top");
+            let mut button_left = rect.right() - 16.0;
+            if action != Action::Nothing {
+                let kind = match action {
+                    Action::Connect | Action::TryAgain => Button::Primary,
+                    _ => Button::Secondary,
+                };
+                let r = widgets::place(
+                    ui,
+                    egui::UiBuilder::new()
+                        .max_rect(Rect::from_min_max(
+                            pos2(rect.left() + 12.0, rect.top()),
+                            pos2(rect.right() - 16.0, rect.bottom()),
+                        ))
+                        .layout(egui::Layout::right_to_left(egui::Align::Center)),
+                    |ui| widgets::button(ui, kind, label, None, true),
+                )
+                .inner;
+                if r.clicked() {
+                    todo.push(Do::Hero(action));
+                }
+                button_left = r.rect.left();
+            }
+            let left = Rect::from_min_max(
+                pos2(rect.left() + 8.0, rect.top() + 4.0),
+                pos2(button_left - 8.0, rect.bottom() - 4.0),
+            );
+            let over_left = back.hovered()
+                && ui
+                    .ctx()
+                    .pointer_hover_pos()
+                    .is_some_and(|pos| left.contains(pos));
+            if over_left {
+                painter.rect_filled(left, CornerRadius::same(8), p.hover);
+            }
+            widgets::focus_ring(ui, left, 8.0, true, &back);
+            status_dot(ui, pos2(left.left() + 16.0, left.center().y), mood);
+            let arrow = if over_left || back.has_focus() {
+                24.0
+            } else {
+                0.0
+            };
+            let text_left = left.left() + 32.0;
+            let text_width = left.right() - 8.0 - arrow - text_left;
+            widgets::text_cut(
+                ui,
+                pos2(text_left, left.center().y - 9.0),
+                Align2::LEFT_CENTER,
+                word,
+                theme::semibold(14.0),
+                word_color,
+                text_width,
+            );
+            widgets::text_cut(
+                ui,
+                pos2(text_left, left.center().y + 10.0),
+                Align2::LEFT_CENTER,
+                &line,
+                theme::regular(12.0),
+                p.text2,
+                text_width,
+            );
+            if arrow > 0.0 {
+                icons::paint(
+                    &painter,
+                    Rect::from_center_size(
+                        pos2(left.right() - 16.0, left.center().y),
+                        vec2(16.0, 16.0),
+                    ),
+                    Icon::Up,
+                    p.text2,
+                );
+            }
+            if back.clicked() {
+                todo.push(Do::Top);
+            }
+        });
+    }
+
+    /// The pinned bar's second line: the profile and what is going on (the reason, when there
+    /// is one).
+    fn bar_line(&self, state: State) -> String {
+        let name = self.current_profile().unwrap_or_default();
+        let host = self
+            .profiles
+            .get(&name)
+            .and_then(|pr| integrations::servers(pr).into_iter().next())
+            .map(|s| s.trim_start_matches("https://").to_string())
+            .unwrap_or_default();
+        let with = |what: &str| {
+            if name.is_empty() {
+                what.to_string()
+            } else if what.is_empty() {
+                name.clone()
+            } else {
+                format!("{name} · {what}")
+            }
+        };
+        match state {
+            State::Idle | State::Connecting | State::Disconnecting | State::Checking => with(&host),
+            State::Waiting => with("needs your sign-in"),
+            State::Browser => with("finish signing in in your browser"),
+            State::Held => with("sign in in the Polytunnel window"),
+            State::Connected => match &self.status {
+                Some(Ok(Status::Connected { since_unix, .. })) => with(&elapsed(*since_unix)),
+                _ => with(&host),
+            },
+            State::Limited => with("some sites may be blocked"),
+            State::Reconnecting => match &self.status {
+                Some(Ok(Status::Reconnecting { attempt, .. })) => {
+                    with(&format!("attempt {attempt}"))
+                }
+                _ => with(&host),
+            },
+            State::Failed => with(failure_title(&self.failure_message())),
+            State::Blocked => with("dropped; traffic is held"),
+            State::Lockdown => "Lockdown is on: connect to use the internet".into(),
+            State::Service => "The Polytunnel service isn't running".into(),
+            State::First => String::new(),
+        }
+    }
+
     fn home_do(&mut self, ctx: &egui::Context, state: State, action: Do) {
         match action {
             Do::Hero(Action::Connect | Action::TryAgain) => {
@@ -1042,6 +1353,7 @@ impl App {
                 }
             }
             Do::Hero(Action::Nothing) => {}
+            Do::Top => self.home_to_top = true,
             Do::Connect(name) => self.connect(ctx, name),
             Do::Select(name) => {
                 if let Some(a) = &mut self.last_attempt {
@@ -1130,6 +1442,16 @@ mod tests {
         ] {
             assert!(["Connect", "Cancel", "Disconnect", "Try again"].contains(&hero_of(state).1));
         }
+    }
+
+    #[test]
+    fn find_matches_names_and_servers_in_any_case() {
+        let servers = vec!["chi.example.com".to_string()];
+        assert!(found("", "Chicago", &servers));
+        assert!(found("  chic ", "Chicago", &servers));
+        assert!(found("EXAMPLE", "Chicago", &servers));
+        assert!(found("ch", "Branch", &[]));
+        assert!(!found("london", "Chicago", &servers));
     }
 
     #[test]
