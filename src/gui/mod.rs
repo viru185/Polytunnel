@@ -536,14 +536,15 @@ struct App {
     /// it.
     load_error: Option<String>,
     selected: Option<String>,
-    /// Home's "Find a profile" text (shown with more than a few profiles; cleared when leaving Home).
+    /// "Find a profile" in Home's profile menu (shown with more than a few profiles; cleared
+    /// when the menu closes).
     profile_filter: String,
     /// Home: scroll to this offset on the next frame (debug builds: `POLYTUNNEL_SCROLL`).
     home_scroll: Option<f32>,
     /// Home: scroll back to the top (smoothly) on the next frame.
     home_to_top: bool,
-    /// Where Home's profile list started last frame, from the top of the page.
-    home_list_top: Option<f32>,
+    /// Home: open the profile menu, ready to type into (Ctrl+F).
+    home_find: bool,
     /// Home's pinned bar is showing.
     home_bar: bool,
     editor: Option<Editor>,
@@ -780,10 +781,10 @@ impl App {
             profiles,
             load_error,
             selected,
-            profile_filter: String::new(),
+            profile_filter: debug_env("POLYTUNNEL_FIND").unwrap_or_default(),
             home_scroll: debug_scroll(),
             home_to_top: false,
-            home_list_top: None,
+            home_find: debug_env("POLYTUNNEL_MENU").is_some(),
             home_bar: false,
             editor: None,
             editor_initial: None,
@@ -1614,10 +1615,16 @@ fn debug_state() -> Option<String> {
 
 /// Debug builds: Home opens scrolled this far (`POLYTUNNEL_SCROLL`, in points), for screenshots.
 fn debug_scroll() -> Option<f32> {
+    debug_env("POLYTUNNEL_SCROLL")?.parse().ok()
+}
+
+/// Debug builds: a screenshot switch (`POLYTUNNEL_MENU` opens Home's profile menu,
+/// `POLYTUNNEL_FIND` types into it).
+fn debug_env(name: &str) -> Option<String> {
     if !cfg!(debug_assertions) {
         return None;
     }
-    std::env::var("POLYTUNNEL_SCROLL").ok()?.parse().ok()
+    std::env::var(name).ok()
 }
 
 fn debug_appearance() -> Option<prefs::Appearance> {

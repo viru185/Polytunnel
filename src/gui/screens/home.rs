@@ -1,5 +1,5 @@
 //! Home: the kill switch chip, the connect button and what the connection is doing, one
-//! banner slot, the connection card (live figures, details, gateway) and the profiles.
+//! banner slot, the profile menu, and the connection card (live figures, details, gateway).
 
 use eframe::egui::{self, Align2, CornerRadius, Rect, Sense, Shadow, Ui, pos2, vec2};
 use polytunnel_core::ipc::{KillSwitchMode, KillSwitchSettings, Status};
@@ -182,16 +182,43 @@ fn row_pill(state: State) -> Option<(&'static str, Tone)> {
     }
 }
 
-/// Things pressed on Home, done after drawing.
-/// Home shows "Find a profile" above the list with more profiles than this.
+/// The profile menu shows "Find a profile" with more profiles than this.
 const FIND_FROM: usize = 6;
 
-/// "Find a profile"'s id (Ctrl+F focuses it).
+/// "Find a profile"'s id.
 const FIND_ID: &str = "home-find";
+
+/// The profile menu's id (Ctrl+F opens it).
+const MENU_ID: &str = "home-profile-menu";
+
+/// A row of the profile menu, and its footer.
+const MENU_ROW: f32 = 56.0;
+const MENU_FOOTER: f32 = 48.0;
 
 /// The bar pinned under the header once the hero has scrolled away.
 const BAR_HEIGHT: f32 = 56.0;
 
+/// Where Home keeps the hero's and the cards' heights from the last pass.
+const SIZES_ID: &str = "home-sizes";
+
+/// Keeps Home's measured heights. When one changed (a banner came, a card opened), the pass
+/// runs again so nothing is drawn out of place; not on two frames in a row, though: while a
+/// card's opening is animated, last frame's heights are close enough.
+fn settle(ctx: &egui::Context, now: (f32, f32), before: (f32, f32)) {
+    if (now.0 - before.0).abs() < 0.5 && (now.1 - before.1).abs() < 0.5 {
+        return;
+    }
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique(SIZES_ID), now));
+    let frame = ctx.cumulative_frame_nr();
+    let last_id = egui::Id::unique(SIZES_ID).with("discarded");
+    let last = ctx.data(|d| d.get_temp::<u64>(last_id));
+    if last != Some(frame.wrapping_sub(1)) {
+        ctx.data_mut(|d| d.insert_temp(last_id, frame));
+        ctx.request_discard("Home: place the cards at the bottom");
+    }
+}
+
+/// Things pressed on Home, done after drawing.
 enum Do {
     Hero(Action),
     /// Back to the top of Home (the pinned bar).
@@ -292,42 +319,39 @@ impl App {
         if state == State::First {
             self.first_run(ui, &mut todo);
         } else {
-            // Ctrl+F: to the top, into "Find a profile".
-            if self.profiles.profiles.len() > FIND_FROM
-                && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F))
-            {
-                self.home_scroll = Some(0.0);
-                ui.memory_mut(|m| m.request_focus(egui::Id::unique(FIND_ID)));
+            // Ctrl+F: the profile menu, ready to type into.
+            if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
+                self.home_find = true;
             }
             let to_top = std::mem::take(&mut self.home_to_top);
             let mut word_bottom = 0.0;
             let ((), scrolled) = body_at(ui, "home", self.home_scroll.take(), |ui| {
                 let top = ui.next_widget_position().y;
-                // How far down the page is scrolled, before anything changes it this frame.
-                let offset = (ui.clip_rect().top() - top).max(0.0);
                 if to_top {
                     ui.scroll_to_rect(
                         Rect::from_min_size(pos2(ui.max_rect().left(), top), vec2(1.0, 1.0)),
                         Some(egui::Align::TOP),
                     );
                 }
+                // No empty band under everything: the cards sit at the bottom, near the
+                // window's edge, and the hero in the middle of the height they leave.
+                let (hero_h, cards_h) = ui
+                    .ctx()
+                    .data(|d| d.get_temp::<(f32, f32)>(egui::Id::unique(SIZES_ID)))
+                    .unwrap_or_default();
+                // The body keeps 16 points under the cards.
+                let spare = (ui.clip_rect().height() - 16.0 - hero_h - cards_h).max(0.0);
+                ui.add_space(spare / 2.0);
+                let hero_top = ui.next_widget_position().y;
                 word_bottom = self.hero(ui, state, &mut todo) - top;
+                let hero_now = ui.next_widget_position().y - hero_top;
+                ui.add_space(spare / 2.0);
+                let cards_top = ui.next_widget_position().y;
                 self.banner_slot(ui, state, &mut todo);
+                self.profile_picker(ui, state, &mut todo);
                 self.connection_card(ui, state, &mut todo);
-                // Scrolled down, the list stays where it is on the screen when what is above it
-                // grows or shrinks (a banner, the stats, the connecting steps), as browsers
-                // anchor scrolling: what was under the pointer doesn't slide away.
-                let list_top = ui.next_widget_position().y - top;
-                if let Some(before) = self.home_list_top
-                    && offset > 0.5
-                    && (list_top - before).abs() > 0.5
-                    && !to_top
-                {
-                    self.home_scroll = Some(offset + list_top - before);
-                    ui.ctx().request_discard("keep the profile list in place");
-                }
-                self.home_list_top = Some(list_top);
-                self.profile_list(ui, state, &mut todo);
+                let cards_now = ui.next_widget_position().y - cards_top;
+                settle(ui.ctx(), (hero_now, cards_now), (hero_h, cards_h));
             });
             self.pinned_bar(ui, state, &scrolled, word_bottom, &mut todo);
         }
@@ -499,11 +523,10 @@ impl App {
             _ => hosts.clone(),
         };
         let line = match state {
-            State::Checking | State::Disconnecting => String::new(),
-            State::Idle | State::Connecting | State::Failed if name.is_empty() => {
-                "Choose a profile below.".into()
-            }
-            State::Idle | State::Connecting | State::Failed => format!("{name} · {hosts}"),
+            // Connecting shows its steps here instead.
+            State::Checking | State::Disconnecting | State::Connecting => String::new(),
+            State::Idle | State::Failed if name.is_empty() => "Choose a profile below.".into(),
+            State::Idle | State::Failed => format!("{name} · {hosts}"),
             State::Lockdown => "Lockdown is on. Connect to use the internet.".into(),
             State::Blocked => format!("{name} dropped, so the kill switch is holding traffic."),
             State::Waiting => format!("{name} needs your sign-in."),
@@ -564,24 +587,28 @@ impl App {
                 )
                 .rect
                 .bottom();
-            if !line.is_empty() {
-                ui.add_space(4.0);
-                ui.add(
+            // One line under the word, the same height in every state, so the profile field
+            // under the hero never moves: the profile and server, or while connecting, the
+            // steps (the field names the profile).
+            ui.add_space(4.0);
+            let (slot, _) =
+                ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
+            if state == State::Connecting {
+                self.steps(ui, slot);
+            } else if !line.is_empty() {
+                ui.put(
+                    slot,
                     egui::Label::new(egui::RichText::new(&line).size(14.0).color(p.text2))
                         .truncate(),
                 );
-            }
-            if state == State::Connecting {
-                ui.add_space(12.0);
-                self.steps(ui);
             }
         });
         ui.add_space(16.0);
         word_bottom
     }
 
-    /// The connecting steps: gateway found, signing in, tunnel.
-    fn steps(&self, ui: &mut Ui) {
+    /// The connecting steps (gateway found, signing in, tunnel), centred in `slot`.
+    fn steps(&self, ui: &mut Ui, slot: Rect) {
         let p = widgets::pal(ui);
         // The window signs in first; then the service brings the tunnel up.
         let tunnel =
@@ -618,7 +645,7 @@ impl App {
             })
             .collect();
         let total: f32 = widths.iter().sum::<f32>() + 16.0 * 2.0;
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 16.0), Sense::hover());
+        let rect = Rect::from_center_size(slot.center(), vec2(slot.width(), 16.0));
         let mut x = rect.center().x - total / 2.0;
         for ((icon, text, done, now), w) in steps.iter().zip(widths) {
             let ink = if *now {
@@ -1036,16 +1063,11 @@ impl App {
         }
     }
 
-    fn profile_list(&mut self, ui: &mut Ui, state: State, todo: &mut Vec<Do>) {
-        let mut right = |ui: &mut Ui| {
-            if widgets::icon_button(ui, Icon::Plus, "Add a profile", 32.0, None).clicked() {
-                todo.push(Do::AddProfile);
-            }
-            if widgets::link(ui, "Manage", false, None).clicked() {
-                todo.push(Do::Go(Page::Profiles));
-            }
-        };
-        widgets::section(ui, "Profiles", Some(&mut right));
+    /// The profile menu: the current profile, as a field; clicked, every profile opens over
+    /// the page, always in the same order (as in the tray menu), with "Find a profile" when
+    /// there are many, then Manage and Add. Choosing one makes it the hero's profile; while a
+    /// connection is up, choosing another switches to it.
+    fn profile_picker(&mut self, ui: &mut Ui, state: State, todo: &mut Vec<Do>) {
         if let Some(e) = &self.load_error {
             widgets::banner(
                 ui,
@@ -1057,102 +1079,324 @@ impl App {
                 ),
                 |_| {},
             );
+            ui.add_space(8.0);
             return;
         }
-        // A long list can be searched, by name or server.
-        if self.profiles.profiles.len() > FIND_FROM {
-            widgets::search_field(
-                ui,
-                &mut self.profile_filter,
-                "Find a profile",
-                egui::Id::unique(FIND_ID),
-            );
-            ui.add_space(8.0);
-        } else {
-            self.profile_filter.clear();
+        let Some(current) = self.current_profile() else {
+            return;
+        };
+        let Some(profile) = self.profiles.get(&current) else {
+            return;
+        };
+        let p = widgets::pal(ui);
+        let ctx = ui.ctx().clone();
+        let menu_id = egui::Id::unique(MENU_ID);
+        let was_open = egui::Popup::is_id_open(&ctx, menu_id);
+        let (integration, _) = integrations::of(profile);
+        let line = integrations::profile_line(profile);
+        // Drawn as a select box: a control's border and the up-down chevrons (the stats card's
+        // chevron below folds open in place; this one opens a list).
+        let frame = egui::Frame::NONE
+            .fill(p.surface)
+            .stroke(egui::Stroke::new(1.0, p.line_strong))
+            .corner_radius(12)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                widgets::list_row(
+                    ui,
+                    Lead::Badge(integration.badge),
+                    &current,
+                    &line,
+                    false,
+                    true,
+                    true,
+                    |ui| {
+                        let (r, _) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
+                        icons::paint(
+                            ui.painter(),
+                            Rect::from_center_size(r.center(), vec2(16.0, 16.0)),
+                            Icon::Selector,
+                            p.text2,
+                        );
+                    },
+                )
+            });
+        // The row's clicks with the border's rect, which the menu lines up with (a popup
+        // goes by the interact rect).
+        let mut field = frame.inner.on_hover_text("Choose a profile");
+        field.rect = frame.response.rect;
+        field.interact_rect = frame.response.rect;
+        ui.add_space(8.0);
+        let find = std::mem::take(&mut self.home_find);
+        if find {
+            field.scroll_to_me(None);
+            egui::Popup::open_id(&ctx, menu_id);
         }
-        let current = self.current_profile();
+        // A popup's first pass only measures it; a second pass shows it in the same frame.
+        if !was_open && field.clicked() {
+            ctx.request_discard("show the profile menu at once");
+        }
+
+        // Everything the menu shows, gathered first: the menu borrows the filter text.
         let active = active_profile(&self.status).is_some() || self.worker.is_some();
-        // Always in the same order (as in the tray menu): choosing or connecting moves nothing.
-        let needle = self.profile_filter.trim();
-        let names: Vec<String> = self
+        let switching = active
+            && !matches!(
+                state,
+                State::Failed
+                    | State::Blocked
+                    | State::Idle
+                    | State::Lockdown
+                    | State::Service
+                    | State::Checking
+            );
+        let entries: Vec<(String, &'static str, String, Vec<String>)> = self
             .profiles
             .profiles
             .iter()
-            .filter(|(name, profile)| found(needle, name, &integrations::servers(profile)))
-            .map(|(name, _)| name.clone())
+            .map(|(name, profile)| {
+                (
+                    name.clone(),
+                    integrations::of(profile).0.badge,
+                    integrations::profile_line(profile),
+                    integrations::servers(profile),
+                )
+            })
             .collect();
-        if names.is_empty() {
-            let p = widgets::pal(ui);
-            let mut clear = false;
-            widgets::card(ui, true, |ui| {
-                ui.vertical_centered(|ui| {
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(format!(
-                                "No profile name or server matches \u{201c}{}\u{201d}.",
-                                self.profile_filter.trim()
-                            ))
-                            .size(14.0)
-                            .color(p.text2),
-                        )
-                        .wrap(),
-                    );
-                    ui.add_space(8.0);
-                    clear = widgets::link(ui, "Clear", true, None).clicked();
-                });
-            });
-            if clear {
-                self.profile_filter.clear();
-            }
-            return;
-        }
-        let count = names.len();
-        widgets::card(ui, false, |ui| {
-            for (i, name) in names.iter().enumerate() {
-                let Some(profile) = self.profiles.get(name) else {
-                    continue;
-                };
-                let (integration, _) = integrations::of(profile);
-                let is_current = current.as_deref() == Some(name.as_str());
-                let line = integrations::profile_line(profile);
-                let response = widgets::list_row(
-                    ui,
-                    Lead::Badge(integration.badge),
-                    name,
-                    &line,
-                    is_current,
-                    i == 0,
-                    i + 1 == count,
-                    |ui| {
-                        let pill = row_pill(state).filter(|_| is_current);
-                        // The current profile keeps its Connect while nothing is happening: the
-                        // button under the pointer doesn't vanish when its row is chosen.
-                        let idle = matches!(state, State::Idle | State::Lockdown);
-                        if let Some((text, tone)) = pill {
-                            widgets::pill(ui, text, tone);
-                        } else if (!is_current || idle) && state != State::Service {
-                            let busy = active
-                                && !matches!(state, State::Failed | State::Blocked | State::Idle);
-                            let verb = if busy { "Switch" } else { "Connect" };
-                            if widgets::button(ui, Button::Quiet, verb, None, true)
-                                .on_hover_text(if busy {
-                                    format!("Stop this connection and connect to {name}")
-                                } else {
-                                    format!("Connect to {name}")
-                                })
-                                .clicked()
-                            {
-                                todo.push(Do::Connect(name.clone()));
+        let many = entries.len() > FIND_FROM;
+
+        // Below the field when the whole list fits there or there is more room below; else
+        // above it, under the header. The list scrolls inside whatever room it gets, cut
+        // between rows.
+        let page = ui.clip_rect();
+        let search_h = if many { 52.0 } else { 0.0 };
+        let extras = search_h + MENU_FOOTER + 2.0;
+        let below = page.bottom() - field.rect.bottom() - 12.0;
+        let above = field.rect.top() - page.top() - 12.0;
+        let wanted = entries.len() as f32 * MENU_ROW + extras;
+        let (align, room) = if wanted <= below || below >= above {
+            (egui::RectAlign::BOTTOM_START, below)
+        } else {
+            (egui::RectAlign::TOP_START, above)
+        };
+        let rows = ((room - extras) / MENU_ROW).floor().max(2.0);
+        // The menu's 1-point border lies outside its content.
+        let width = field.rect.width() - 2.0;
+        // For its first passes after opening, the menu shows the current profile.
+        let age_id = menu_id.with("age");
+        let age = if was_open {
+            ctx.data(|d| d.get_temp::<u32>(age_id).unwrap_or(0))
+                .saturating_add(1)
+        } else {
+            0
+        };
+        ctx.data_mut(|d| d.insert_temp(age_id, age));
+        let reveal = age < 3;
+
+        let mut chosen: Option<String> = None;
+        let mut go: Option<Do> = None;
+        let filter = &mut self.profile_filter;
+        egui::Popup::from_response(&field)
+            .id(menu_id)
+            .open_memory(field.clicked().then_some(egui::SetOpenCommand::Toggle))
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .align(align)
+            .align_alternatives(&[])
+            .gap(4.0)
+            .width(width)
+            .frame(
+                egui::Frame::NONE
+                    .fill(p.dialog)
+                    .stroke(egui::Stroke::new(1.0, p.line_strong))
+                    .corner_radius(12)
+                    .shadow(Shadow {
+                        offset: [0, 8],
+                        blur: 24,
+                        spread: 0,
+                        color: egui::Color32::from_black_alpha(if p.dark { 140 } else { 40 }),
+                    }),
+            )
+            .show(|ui| {
+                ui.set_width(width);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let mut enter = false;
+                if many {
+                    egui::Frame::NONE
+                        .inner_margin(egui::Margin::same(8))
+                        .show(ui, |ui| {
+                            let r = widgets::search_field(
+                                ui,
+                                filter,
+                                "Find a profile",
+                                egui::Id::unique(FIND_ID),
+                            );
+                            if !was_open || find {
+                                r.request_focus();
                             }
+                            // Enter takes the first match.
+                            enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        });
+                }
+                let needle = filter.trim().to_string();
+                let shown: Vec<_> = entries
+                    .iter()
+                    .filter(|(name, _, _, servers)| found(&needle, name, servers))
+                    .collect();
+                if shown.is_empty() {
+                    egui::Frame::NONE
+                        .inner_margin(egui::Margin::symmetric(16, 16))
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(format!(
+                                        "No profile name or server matches \u{201c}{needle}\u{201d}."
+                                    ))
+                                    .size(14.0)
+                                    .color(p.text2),
+                                )
+                                .wrap(),
+                            );
+                        });
+                } else {
+                    let mut list = egui::ScrollArea::vertical()
+                        .id_salt("home-profile-menu-list")
+                        .max_height(rows * MENU_ROW)
+                        .auto_shrink([false, true]);
+                    // Opening: the current profile near the middle, starting on a whole row.
+                    if reveal && let Some(i) = shown.iter().position(|(n, ..)| *n == current) {
+                        let rows = rows as usize;
+                        let top = i
+                            .saturating_sub((rows - 1) / 2)
+                            .min(shown.len().saturating_sub(rows));
+                        list = list.vertical_scroll_offset(top as f32 * MENU_ROW);
+                    }
+                    let output = list.show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            for (i, (name, badge, line, _)) in shown.iter().enumerate() {
+                                let is_current = *name == current;
+                                let row = widgets::list_row(
+                                    ui,
+                                    Lead::Badge(badge),
+                                    name,
+                                    line,
+                                    is_current,
+                                    i == 0 && !many,
+                                    false,
+                                    |ui| {
+                                        if is_current {
+                                            match row_pill(state) {
+                                                Some((text, tone)) => {
+                                                    widgets::pill(ui, text, tone);
+                                                }
+                                                None => {
+                                                    let (r, _) = ui.allocate_exact_size(
+                                                        vec2(24.0, 24.0),
+                                                        Sense::hover(),
+                                                    );
+                                                    icons::paint(
+                                                        ui.painter(),
+                                                        Rect::from_center_size(
+                                                            r.center(),
+                                                            vec2(16.0, 16.0),
+                                                        ),
+                                                        Icon::Check,
+                                                        p.accent,
+                                                    );
+                                                }
+                                            }
+                                        } else if switching {
+                                            ui.label(
+                                                egui::RichText::new("Switch")
+                                                    .font(theme::semibold(14.0))
+                                                    .color(p.accent),
+                                            );
+                                        }
+                                    },
+                                );
+                                let row = if switching && !is_current {
+                                    row.on_hover_text(format!(
+                                        "Stop this connection and connect to {name}"
+                                    ))
+                                } else {
+                                    row
+                                };
+                                if row.clicked() {
+                                    chosen = Some(name.clone());
+                                }
+                            }
+                        });
+                    // Under the search field, a divider over the rows that scroll under it.
+                    if many {
+                        let top = output.inner_rect;
+                        ui.painter().hline(
+                            top.x_range(),
+                            top.top() + 0.5,
+                            egui::Stroke::new(1.0, p.line),
+                        );
+                    }
+                }
+                if enter && chosen.is_none() {
+                    chosen = shown.first().map(|(name, ..)| name.clone());
+                }
+                // Manage and Add, under a divider.
+                let (rect, _) =
+                    ui.allocate_exact_size(vec2(width, MENU_FOOTER), Sense::hover());
+                ui.painter().hline(
+                    rect.x_range(),
+                    rect.top() + 0.5,
+                    egui::Stroke::new(1.0, p.line),
+                );
+                widgets::place(
+                    ui,
+                    egui::UiBuilder::new()
+                        .max_rect(rect.shrink2(vec2(8.0, 0.0)))
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        if widgets::button(
+                            ui,
+                            Button::Quiet,
+                            "Manage profiles",
+                            Some(Icon::Gear),
+                            true,
+                        )
+                        .clicked()
+                        {
+                            go = Some(Do::Go(Page::Profiles));
                         }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if widgets::button(
+                                ui,
+                                Button::Quiet,
+                                "Add a profile",
+                                Some(Icon::Plus),
+                                true,
+                            )
+                            .clicked()
+                            {
+                                go = Some(Do::AddProfile);
+                            }
+                        });
                     },
                 );
-                if response.clicked() && !active && !is_current {
-                    todo.push(Do::Select(name.clone()));
-                }
+            });
+        if let Some(name) = chosen {
+            if name != current {
+                todo.push(if switching {
+                    Do::Connect(name)
+                } else {
+                    Do::Select(name)
+                });
             }
-        });
+            egui::Popup::close_id(&ctx, menu_id);
+        }
+        if let Some(action) = go {
+            todo.push(action);
+            egui::Popup::close_id(&ctx, menu_id);
+        }
+        // Closed (chosen, clicked outside, Esc): the next time it opens with everything.
+        if was_open && !egui::Popup::is_id_open(&ctx, menu_id) {
+            self.profile_filter.clear();
+        }
     }
 
     /// Scrolled past the hero: a bar under the header with the state and the same action, so
