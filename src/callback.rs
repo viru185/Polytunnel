@@ -1,14 +1,21 @@
 //! Login callbacks between processes.
 //!
-//! The browser starts `polytunnel --callback <globalprotectcallback:...>`; that process hands
-//! the link to the `polytunnel auth` process waiting for it over a per-user local socket (a
-//! named pipe on Windows, a socket file in the user's runtime directory elsewhere) and exits.
-//! The same command can be run by hand to deliver a link copied from the browser.
+//! The browser starts `polytunnelw --callback <globalprotectcallback:...>` (`polytunnel` on
+//! Linux); that process hands the link to the Polytunnel process waiting for it (the window, or
+//! `polytunnel auth`) over a per-user local socket (a named pipe on Windows, a socket file in
+//! the user's runtime directory elsewhere) and exits. The same command can be run by hand to
+//! deliver a link copied from the browser.
+//!
+//! Each process owns the socket once, from its first sign-in until it ends; each sign-in takes
+//! the "waiting" slot while it waits. A link that arrives while no sign-in waits is refused,
+//! so the sending process can say so instead of reporting success.
 
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 
 use interprocess::local_socket::{
@@ -55,45 +62,39 @@ fn listener_options() -> io::Result<ListenerOptions<'static>> {
     Ok(ListenerOptions::new().name(socket_name()?))
 }
 
-/// Receives callback links while it lives.
+/// The sign-in waiting for a link: its number and where to send the link.
+type Slot = Mutex<Option<(u64, Sender<String>)>>;
+
+/// This process's socket server, once started: the slot it delivers to.
+static SERVER: Mutex<Option<Arc<Slot>>> = Mutex::new(None);
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Receives callback links while it lives. A newer listener in the same process takes over
+/// from an older one.
 pub struct Listener {
     rx: Receiver<String>,
+    slot: Arc<Slot>,
+    id: u64,
 }
 
 impl Listener {
     pub fn start() -> io::Result<Self> {
-        if !cfg!(windows) {
-            let dir = paths::runtime_dir();
-            fs::create_dir_all(&dir)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
-            }
-            // A leftover socket from a crashed run would make binding fail.
-            let _ = fs::remove_file(socket_file());
-        }
-        let listener = listener_options()?.create_sync()?;
-        let (tx, rx) = mpsc::channel();
-        thread::Builder::new()
-            .name("callback-listener".into())
-            .spawn(move || {
-                for conn in listener.incoming().filter_map(Result::ok) {
-                    let mut reader = BufReader::new(conn);
-                    let mut line = String::new();
-                    let read = reader
-                        .by_ref()
-                        .take(MAX_CALLBACK_LEN as u64 + 2)
-                        .read_line(&mut line);
-                    if read.is_ok() {
-                        let _ = reader.get_mut().write_all(b"ok\n");
-                        if tx.send(line.trim().to_string()).is_err() {
-                            break;
-                        }
-                    }
+        let slot = {
+            let mut server = SERVER.lock().unwrap_or_else(PoisonError::into_inner);
+            match server.as_ref() {
+                Some(slot) => slot.clone(),
+                None => {
+                    let slot = Arc::new(Mutex::new(None));
+                    serve(slot.clone())?;
+                    *server = Some(slot.clone());
+                    slot
                 }
-            })?;
-        Ok(Listener { rx })
+            }
+        };
+        let (tx, rx) = mpsc::channel();
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some((id, tx));
+        Ok(Listener { rx, slot, id })
     }
 
     pub fn receiver(&self) -> &Receiver<String> {
@@ -101,13 +102,66 @@ impl Listener {
     }
 }
 
-/// Hands `link` to the waiting login.
+impl Drop for Listener {
+    fn drop(&mut self) {
+        let mut waiting = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
+        if waiting.as_ref().is_some_and(|(id, _)| *id == self.id) {
+            *waiting = None;
+        }
+    }
+}
+
+/// Starts the socket server, which lives as long as the process.
+fn serve(slot: Arc<Slot>) -> io::Result<()> {
+    if !cfg!(windows) {
+        let dir = paths::runtime_dir();
+        fs::create_dir_all(&dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+        }
+        // A leftover socket from a crashed run would make binding fail.
+        let _ = fs::remove_file(socket_file());
+    }
+    let listener = listener_options()?.create_sync()?;
+    thread::Builder::new()
+        .name("callback-listener".into())
+        .spawn(move || {
+            for conn in listener.incoming().filter_map(Result::ok) {
+                let mut reader = BufReader::new(conn);
+                let mut line = String::new();
+                let read = reader
+                    .by_ref()
+                    .take(MAX_CALLBACK_LEN as u64 + 2)
+                    .read_line(&mut line);
+                if read.is_err() {
+                    continue;
+                }
+                let delivered = slot
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .as_ref()
+                    .is_some_and(|(_, tx)| tx.send(line.trim().to_string()).is_ok());
+                let reply: &[u8] = if delivered { b"ok\n" } else { b"none\n" };
+                let _ = reader.get_mut().write_all(reply);
+            }
+        })?;
+    Ok(())
+}
+
+/// Hands `link` to the waiting sign-in. Fails when no Polytunnel process is listening, or one
+/// is but no sign-in is waiting.
 pub fn send(link: &str) -> io::Result<()> {
     let mut conn = BufReader::new(Stream::connect(socket_name()?)?);
     conn.get_mut().write_all(format!("{link}\n").as_bytes())?;
     let mut reply = String::new();
     conn.read_line(&mut reply)?;
-    Ok(())
+    if reply.trim() == "ok" {
+        Ok(())
+    } else {
+        Err(io::Error::other("no sign-in is waiting"))
+    }
 }
 
 pub fn is_callback_link(text: &str) -> bool {
@@ -130,10 +184,11 @@ pub fn run(link: &str) -> i32 {
             println!("Login handed to Polytunnel.");
             0
         }
-        Err(_) => {
+        Err(e) => {
+            crate::applog::write("WARN", &format!("a sign-in link was not delivered: {e}"));
             report(
-                "No Polytunnel login is waiting for this link.\n\
-                 Start the login again with `polytunnel auth`.",
+                "No Polytunnel sign-in is waiting for this link.\n\
+                 Start the sign-in again in Polytunnel, then finish it in the browser.",
             );
             1
         }
@@ -150,15 +205,60 @@ fn report(message: &str) {
 mod tests {
     use super::*;
 
+    use std::time::Duration;
+
+    /// The socket is per user, so the tests that use it take turns.
+    static SOCKET: Mutex<()> = Mutex::new(());
+
+    fn socket_turn() -> std::sync::MutexGuard<'static, ()> {
+        SOCKET.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     #[test]
     fn a_sent_link_reaches_the_listener() {
+        let _turn = socket_turn();
         let listener = Listener::start().expect("start the callback listener");
         send("globalprotectcallback:FAKE-test-payload").expect("send a link");
         let got = listener
             .receiver()
-            .recv_timeout(std::time::Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(5))
             .expect("receive the link");
         assert_eq!(got, "globalprotectcallback:FAKE-test-payload");
+    }
+
+    #[test]
+    fn sign_ins_one_after_another_each_get_their_link() {
+        let _turn = socket_turn();
+        for n in 0..3 {
+            let listener = Listener::start().expect("start the callback listener");
+            send(&format!("globalprotectcallback:FAKE-{n}")).expect("send a link");
+            let got = listener
+                .receiver()
+                .recv_timeout(Duration::from_secs(5))
+                .expect("receive the link");
+            assert_eq!(got, format!("globalprotectcallback:FAKE-{n}"));
+        }
+    }
+
+    #[test]
+    fn a_link_with_no_sign_in_waiting_is_refused() {
+        let _turn = socket_turn();
+        drop(Listener::start().expect("start the callback listener"));
+        assert!(send("globalprotectcallback:FAKE-nobody").is_err());
+    }
+
+    #[test]
+    fn a_newer_sign_in_takes_over_and_the_older_one_ending_does_not_undo_that() {
+        let _turn = socket_turn();
+        let older = Listener::start().expect("start the callback listener");
+        let newer = Listener::start().expect("start the callback listener");
+        drop(older);
+        send("globalprotectcallback:FAKE-newer").expect("send a link");
+        let got = newer
+            .receiver()
+            .recv_timeout(Duration::from_secs(5))
+            .expect("receive the link");
+        assert_eq!(got, "globalprotectcallback:FAKE-newer");
     }
 
     #[test]

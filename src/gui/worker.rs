@@ -415,7 +415,15 @@ impl Prompter for GuiPrompter<'_> {
                 });
         }
         if self.listener.is_none() {
-            self.listener = callback::Listener::start().ok();
+            match callback::Listener::start() {
+                Ok(listener) => self.listener = Some(listener),
+                Err(e) => {
+                    crate::applog::write("WARN", &format!("cannot listen for sign-in links: {e}"));
+                    self.events.progress(format!(
+                        "The browser can't hand the sign-in back automatically ({e}):                          copy the link from the browser and paste it here."
+                    ));
+                }
+            }
         }
         if let Some(listener) = &self.listener {
             while listener.receiver().try_recv().is_ok() {}
@@ -543,10 +551,16 @@ impl GuiPrompter<'_> {
             };
             if let Some(link) = link {
                 match sso::parse_callback(&link) {
-                    Ok(result) => return Ok(result),
-                    Err(e) => self
-                        .events
-                        .progress(format!("Ignoring a login link that could not be used: {e}")),
+                    Ok(result) => {
+                        self.events
+                            .progress("Sign-in link received from the browser.".to_string());
+                        return Ok(result);
+                    }
+                    Err(e) => {
+                        crate::applog::write("WARN", &format!("unusable sign-in link: {e}"));
+                        self.events
+                            .progress(format!("Ignoring a login link that could not be used: {e}"));
+                    }
                 }
             }
         }
