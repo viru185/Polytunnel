@@ -1279,7 +1279,8 @@ pub fn banner(
                                 .wrap(),
                         );
                     }
-                    // The actions, laid out apart first: an empty band takes no space.
+                    // The actions, laid out apart first: an empty band takes no space. Aligned to
+                    // the top: centred, each button would sit in the middle of this tall area.
                     let top = ui.cursor().top() + 10.0;
                     let area = Rect::from_min_max(
                         pos2(ui.cursor().left(), top),
@@ -1288,7 +1289,7 @@ pub fn banner(
                     let used = place(
                         ui,
                         egui::UiBuilder::new().max_rect(area).layout(
-                            egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
+                            egui::Layout::left_to_right(egui::Align::Min).with_main_wrap(true),
                         ),
                         |ui| {
                             ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
