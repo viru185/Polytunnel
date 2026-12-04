@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.1](https://github.com/viru185/Polytunnel/compare/v0.1.0...v0.1.1) (2026-12-04)
+
+
+### Bug Fixes
+
+* sign-in hand-off, a fixed-size window and a profile menu on Home ([#19](https://github.com/viru185/Polytunnel/issues/19)) ([e0927a4](https://github.com/viru185/Polytunnel/commit/e0927a44ce1a61284f3e9fdf9c92a3062c2a441a))
+
 ## 0.1.0 (2026-11-28)
 
 
