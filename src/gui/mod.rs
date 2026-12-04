@@ -598,6 +598,8 @@ struct App {
     fake: bool,
     /// `POLYTUNNEL_FRAMES`: frame timings, to check how smoothly the window redraws.
     frames: Option<frames::FrameLog>,
+    /// `POLYTUNNEL_SHOT` (debug builds): a screenshot once the window has settled.
+    shot: Option<frames::Shot>,
     /// The activity log shows only warnings and problems.
     problems_only: bool,
     /// A connection the tray asked for, started on the first frame.
@@ -818,6 +820,7 @@ impl App {
             reconnect_started: None,
             fake: fake.is_some(),
             frames: frames::FrameLog::from_env(),
+            shot: frames::Shot::from_env(),
             problems_only: false,
             pending_connect,
             gateways: None,
@@ -2059,6 +2062,9 @@ fn change_line(
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if let Some(shot) = &mut self.shot {
+            shot.update(ctx);
+        }
         if let Some(frames) = &mut self.frames {
             frames.begin(frame.info().cpu_usage);
         }

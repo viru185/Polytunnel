@@ -46,3 +46,66 @@ impl FrameLog {
         let _ = self.out.flush();
     }
 }
+
+/// Debug builds: `POLYTUNNEL_SHOT=<file.bmp>` saves the window as drawn once it has settled
+/// (popups shown, animations done), then exits. It works with the screen locked, for checking
+/// screens with the `POLYTUNNEL_SCREEN`, `POLYTUNNEL_STATE` and similar switches.
+pub struct Shot {
+    path: std::path::PathBuf,
+    sent: bool,
+}
+
+impl Shot {
+    pub fn from_env() -> Option<Self> {
+        if !cfg!(debug_assertions) {
+            return None;
+        }
+        Some(Shot {
+            path: std::env::var_os("POLYTUNNEL_SHOT")?.into(),
+            sent: false,
+        })
+    }
+
+    /// Called every frame.
+    pub fn update(&mut self, ctx: &eframe::egui::Context) {
+        if self.sent {
+            return;
+        }
+        if ctx.input(|i| i.time) < 0.8 || ctx.cumulative_frame_nr() < 4 {
+            ctx.request_repaint();
+            return;
+        }
+        self.sent = true;
+        let path = self.path.clone();
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Screenshot(
+            eframe::egui::ScreenshotCallback::new(move |image| {
+                std::process::exit(i32::from(write_bmp(&path, &image).is_err()));
+            }),
+        ));
+    }
+}
+
+/// A 32-bit, top-down BMP: no encoder needed.
+fn write_bmp(path: &std::path::Path, image: &eframe::egui::ColorImage) -> std::io::Result<()> {
+    let [w, h] = image.size;
+    let (w, h) = (w as u32, h as u32);
+    let data = w * h * 4;
+    let mut out = Vec::with_capacity(54 + data as usize);
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&(54 + data).to_le_bytes());
+    out.extend_from_slice(&[0; 4]);
+    out.extend_from_slice(&54u32.to_le_bytes());
+    out.extend_from_slice(&40u32.to_le_bytes());
+    out.extend_from_slice(&(w as i32).to_le_bytes());
+    out.extend_from_slice(&(-(h as i32)).to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&32u16.to_le_bytes());
+    out.extend_from_slice(&[0; 4]);
+    out.extend_from_slice(&data.to_le_bytes());
+    out.extend_from_slice(&[0; 16]);
+    for pixel in &image.pixels {
+        let [r, g, b, a] = pixel.to_srgba_unmultiplied();
+        out.extend_from_slice(&[b, g, r, a]);
+    }
+    std::fs::write(path, out)
+}
