@@ -3,6 +3,7 @@
 
 pub mod agent;
 mod dialogs;
+mod frames;
 mod icons;
 mod integrations;
 mod notify;
@@ -107,6 +108,15 @@ pub fn run_window_with(connect: Option<String>) -> i32 {
     let options = eframe::NativeOptions {
         viewport,
         centered: place.is_none(),
+        // With vsync, every frame waits for the screen, and eframe draws each resize step twice
+        // on Windows, so the content trails the window's edge at half the screen's rate. Without
+        // it (as Alacritty does), Windows' compositor still shows whole frames. Frames are only
+        // drawn when something changes; the spinner, the one lasting animation, asks for at most
+        // 60 a second.
+        glow_options: eframe::egui_glow::GlowConfiguration {
+            vsync: false,
+            ..Default::default()
+        },
         ..Default::default()
     };
     let result = eframe::run_native(
@@ -536,6 +546,14 @@ struct App {
     prompt: Option<PromptUi>,
     browser: Option<BrowserUi>,
     log: VecDeque<LogLine>,
+    /// Lines logged since the window opened.
+    logged: u64,
+    /// Activity's list of log lines. Only the lines in view are laid out: wrapping all 500
+    /// again on every step of a resize takes longer than a frame.
+    activity_list: egui_virtual_list::VirtualList,
+    /// What the Activity list showed last (lines logged, lines kept, problems only); when it
+    /// changes, the list measures its lines again.
+    activity_shown: (u64, usize, bool),
     /// The page stack: Home at the bottom, the open page on top.
     pages: Vec<Page>,
     prefs: prefs::Prefs,
@@ -566,6 +584,8 @@ struct App {
     reconnect_started: Option<Instant>,
     /// Debug builds: a made-up status for screenshots (`POLYTUNNEL_STATE`); nothing is saved.
     fake: bool,
+    /// `POLYTUNNEL_FRAMES`: frame timings, to check how smoothly the window redraws.
+    frames: Option<frames::FrameLog>,
     /// The activity log shows only warnings and problems.
     problems_only: bool,
     /// A connection the tray asked for, started on the first frame.
@@ -579,7 +599,9 @@ struct App {
     autostart: bool,
     /// The troubleshooting trace switch.
     trace: bool,
-    link_status: String,
+    /// Which program receives GlobalProtect browser sign-in links (read from the registry
+    /// when the window opens, regains focus or changes it; not on every frame).
+    links: uri::Status,
     /// The kill switch, as last reported (`None` while the service cannot be asked).
     killswitch: Option<KillSwitchState>,
     /// A newer release the service can install.
@@ -608,15 +630,6 @@ fn load_profiles() -> (Profiles, Option<String>) {
             Profiles::default(),
             Some(format!("{}: {e}", path.display())),
         ),
-    }
-}
-
-fn link_status_text() -> String {
-    match uri::status() {
-        uri::Status::Polytunnel(_) => "Polytunnel handles GlobalProtect browser sign-ins.".into(),
-        uri::Status::Other(_) => "Another program handles GlobalProtect browser sign-ins.".into(),
-        uri::Status::NotRegistered => "No program handles GlobalProtect browser sign-ins.".into(),
-        uri::Status::Unsupported => String::new(),
     }
 }
 
@@ -762,6 +775,16 @@ impl App {
             prompt: None,
             browser: None,
             log: VecDeque::new(),
+            logged: 0,
+            activity_list: {
+                let mut list = egui_virtual_list::VirtualList::new();
+                // Not hidden while resizing (it would redraw flat out meanwhile), and the scroll
+                // offset stays as it is, as egui keeps it elsewhere.
+                list.hide_on_resize(None);
+                list.scroll_position_sync_on_resize(false);
+                list
+            },
+            activity_shown: (0, 0, false),
             pages: vec![Page::Home],
             prefs,
             place: None,
@@ -777,6 +800,7 @@ impl App {
             caption: None,
             reconnect_started: None,
             fake: fake.is_some(),
+            frames: frames::FrameLog::from_env(),
             problems_only: false,
             pending_connect,
             gateways: None,
@@ -787,7 +811,7 @@ impl App {
             confirm: None,
             autostart: autostart::enabled(),
             trace: crate::trace::enabled(),
-            link_status: link_status_text(),
+            links: uri::status(),
             killswitch: None,
             update: None,
             was_focused: true,
@@ -873,6 +897,7 @@ impl App {
         if self.log.len() >= LOG_LINES {
             self.log.pop_front();
         }
+        self.logged += 1;
         self.log.push_back(LogLine {
             time: clock(),
             level,
@@ -1212,7 +1237,7 @@ impl App {
             self.prompt = None;
             self.browser = None;
             // A browser sign-in may have registered Polytunnel for GlobalProtect links.
-            self.link_status = link_status_text();
+            self.links = uri::status();
         }
         if let Some(view) = &mut self.gateways
             && let Some(rx) = &view.pending
@@ -1968,7 +1993,10 @@ fn change_line(
 }
 
 impl eframe::App for App {
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if let Some(frames) = &mut self.frames {
+            frames.begin(frame.info().cpu_usage);
+        }
         if let Some(name) = self.pending_connect.take() {
             if self.busy() {
                 self.log_at(
@@ -2032,7 +2060,7 @@ impl eframe::App for App {
         let focused = ctx.input(|i| i.focused);
         if focused && !self.was_focused {
             self.autostart = autostart::enabled();
-            self.link_status = link_status_text();
+            self.links = uri::status();
         }
         self.was_focused = focused;
         // Where the window is, to open it there next time.
@@ -2108,6 +2136,9 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.prompts(&ctx);
         self.confirmations(&ctx);
+        if let Some(frames) = &mut self.frames {
+            frames.end(ctx.content_rect().width());
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

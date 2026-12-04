@@ -1273,6 +1273,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "egui_virtual_list"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "44e6d16a31f7638490e7f9f810102e3b75675bdd66f7f1863211a93e4c96a971"
+dependencies = [
+ "egui",
+ "web-time",
+]
+
+[[package]]
 name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3807,6 +3817,7 @@ version = "0.1.0"
 dependencies = [
  "dirs",
  "eframe",
+ "egui_virtual_list",
  "getrandom 0.4.3",
  "ico",
  "interprocess",

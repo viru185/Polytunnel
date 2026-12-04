@@ -1759,7 +1759,9 @@ pub fn hero_button(ui: &mut Ui, mood: Mood, label: &str, light_on: f32) -> Respo
         painter.add(Shape::line(points, Stroke::new(3.0, arc_color)));
     }
     if spinning {
-        ui.ctx().request_repaint();
+        // About 60 frames a second (vsync is off, so an immediate repaint would spin flat out).
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(16));
     }
 
     let disc_rect = Rect::from_center_size(c, vec2(disc_r * 2.0, disc_r * 2.0));
