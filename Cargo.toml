@@ -155,7 +155,7 @@ des = "0.9.0"
 crypto-bigint = { version = "0.7.11", default-features = false, features = ["alloc", "zeroize"] }
 dirs = "7.0.0"
 elliptic-curve = { version = "0.14.3", default-features = false, features = ["sec1"] }
-eframe = { version = "0.37.0", default-features = false, features = ["glow", "default_fonts", "clipboard"] }
+eframe = { version = "0.38.0", default-features = false, features = ["glow", "default_fonts", "clipboard"] }
 egui_virtual_list = "0.13.0"
 form_urlencoded = "1.2"
 getrandom = "0.4.3"
