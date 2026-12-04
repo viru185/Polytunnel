@@ -2,9 +2,15 @@
 //! default-browser hand-off is not possible.
 //!
 //! ```text
-//! polytunnel-sso --url <login URL> [--title <text>]
-//! polytunnel-sso --html [--title <text>]     (the page to show comes on standard input)
+//! polytunnel-sso --url <login URL> [--title <text>] [--local-proxy]
+//! polytunnel-sso --html [--title <text>] [--local-proxy]   (the page comes on standard input)
 //! ```
+//!
+//! `--local-proxy` (Windows): the kill switch is holding traffic, which lets this program out but
+//! not the web view's own processes, so the web view goes through a proxy in this program.
+//!
+//! The web view keeps its data (the sign-in cookies) in `%LOCALAPPDATA%\Polytunnel\WebView2`:
+//! its default, next to the program, is inside Program Files, where it can't be created.
 //!
 //! It shows the login in an embedded web view (WebView2 on Windows, WKWebView on macOS),
 //! catches the `globalprotectcallback:` link the portal ends with, or a final page that carries
@@ -18,6 +24,9 @@
 #![cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 
 use std::io::Read;
+
+#[cfg_attr(not(windows), allow(dead_code))]
+mod proxy;
 
 /// What the window ended with.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,6 +62,8 @@ enum Source {
 struct Args {
     source: Source,
     title: String,
+    /// Send the web view's traffic through this program (see the module notes).
+    local_proxy: bool,
 }
 
 fn parse_args(
@@ -62,11 +73,13 @@ fn parse_args(
     let mut url = None;
     let mut html = false;
     let mut title = "Sign in".to_string();
+    let mut local_proxy = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--url" => url = Some(it.next().ok_or("--url needs a value")?.clone()),
             "--html" => html = true,
+            "--local-proxy" => local_proxy = true,
             "--title" => title = it.next().ok_or("--title needs a value")?.clone(),
             other => return Err(format!("unknown argument {other}")),
         }
@@ -79,7 +92,11 @@ fn parse_args(
         (None, true) => Source::Html(stdin().map_err(|e| e.to_string())?),
         _ => return Err("give either --url <address> or --html".into()),
     };
-    Ok(Args { source, title })
+    Ok(Args {
+        source,
+        title,
+        local_proxy,
+    })
 }
 
 /// Whether a page's source carries a SAML result (GlobalProtect puts it in a comment).
@@ -120,9 +137,36 @@ mod window {
     use tao::event::{Event, WindowEvent};
     use tao::event_loop::{ControlFlow, EventLoopBuilder};
     use tao::window::WindowBuilder;
-    use wry::WebViewBuilder;
+    use wry::{WebContext, WebViewBuilder};
 
     use super::{Args, Outcome, PAGE_SCRIPT, Source, carries_result};
+
+    /// Where the web view keeps its data: per user, and apart for the proxied mode (the web
+    /// view refuses to share a folder between different start options).
+    #[cfg(windows)]
+    fn data_folder(local_proxy: bool) -> Result<Option<std::path::PathBuf>, String> {
+        let base = std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is not set")?;
+        let dir = std::path::PathBuf::from(base)
+            .join("Polytunnel")
+            .join(if local_proxy {
+                "WebView2-held"
+            } else {
+                "WebView2"
+            });
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("cannot create the web view's folder {}: {e}", dir.display()))?;
+        Ok(Some(dir))
+    }
+
+    #[cfg(not(windows))]
+    fn data_folder(_local_proxy: bool) -> Result<Option<std::path::PathBuf>, String> {
+        Ok(None)
+    }
+
+    fn fail(message: &str) -> ! {
+        eprintln!("polytunnel-sso: {message}");
+        std::process::exit(1);
+    }
 
     pub fn run(args: Args) -> ! {
         let event_loop = EventLoopBuilder::<Outcome>::with_user_event().build();
@@ -139,7 +183,21 @@ mod window {
         };
         let on_navigate = event_loop.create_proxy();
         let on_ipc = event_loop.create_proxy();
-        let builder = WebViewBuilder::new()
+        let mut context =
+            WebContext::new(data_folder(args.local_proxy).unwrap_or_else(|e| fail(&e)));
+        let builder = WebViewBuilder::new_with_web_context(&mut context);
+        #[cfg(windows)]
+        let builder = if args.local_proxy {
+            let address = super::proxy::start(443)
+                .unwrap_or_else(|e| fail(&format!("cannot start the sign-in proxy: {e}")));
+            builder.with_proxy_config(wry::ProxyConfig::Http(wry::ProxyEndpoint {
+                host: address.ip().to_string(),
+                port: address.port().to_string(),
+            }))
+        } else {
+            builder
+        };
+        let builder = builder
             .with_initialization_script(PAGE_SCRIPT)
             .with_navigation_handler(move |url| {
                 if url
@@ -164,13 +222,18 @@ mod window {
         let webview = match builder.build(&window) {
             Ok(w) => w,
             Err(e) => {
-                eprintln!("polytunnel-sso: cannot start the web view: {e}");
-                std::process::exit(1);
+                let text = e.to_string();
+                let hint = if text.contains("0x80070002") {
+                    " (is the Microsoft Edge WebView2 Runtime installed?)"
+                } else {
+                    ""
+                };
+                fail(&format!("cannot start the web view: {text}{hint}"));
             }
         };
         event_loop.run(move |event, _, control_flow| {
             *control_flow = ControlFlow::Wait;
-            let _ = &webview;
+            let _ = (&webview, &context);
             let outcome = match event {
                 Event::UserEvent(outcome) => Some(outcome),
                 Event::WindowEvent {

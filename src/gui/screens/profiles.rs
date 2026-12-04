@@ -553,7 +553,7 @@ mod tests {
         });
         assert_eq!(
             integrations::profile_line(&profile),
-            "GlobalProtect · vpn.example.com"
+            "vpn.example.com · GlobalProtect"
         );
     }
 }

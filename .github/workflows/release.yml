@@ -76,7 +76,7 @@ jobs:
       CARGO_TERM_COLOR: always
       # Everything that is packaged; the --author smoke test covers the two main programs.
       BINS: polytunnel polytunnel-daemon polytunnel-sso
-      # Signing runs only when its secrets exist (see SECURITY.md); releases are unsigned until then.
+      # Signing runs only when its secrets exist (see docs/releasing.md); releases are unsigned until then.
       WINDOWS_SIGNING: ${{ secrets.AZURE_CLIENT_ID != '' }}
       MACOS_SIGNING: ${{ secrets.MACOS_APP_P12 != '' }}
       MACOS_NOTARIZING: ${{ secrets.APPLE_API_KEY != '' }}
@@ -281,5 +281,18 @@ jobs:
           echo "$UPDATE_SIGNING_KEY" > "$key"
           openssl pkeyutl -sign -inkey "$key" -rawin -in latest.json | base64 -w0 > latest.json.sig
           rm -f "$key"
+      - name: Check the signature against the key built into the service
+        if: env.UPDATE_SIGNING == 'true'
+        env:
+          UPDATE_PUBLIC_KEY: ${{ vars.UPDATE_PUBLIC_KEY }}
+        run: |
+          # A signing key that doesn't match UPDATE_PUBLIC_KEY would ship updates nobody can install.
+          [ -n "$UPDATE_PUBLIC_KEY" ] || { echo "UPDATE_PUBLIC_KEY is not set" >&2; exit 1; }
+          der="$RUNNER_TEMP/update-key.der"
+          # SubjectPublicKeyInfo header for Ed25519, then the raw 32-byte key.
+          { printf '\x30\x2a\x30\x05\x06\x03\x2b\x65\x70\x03\x21\x00'; printf %s "$UPDATE_PUBLIC_KEY" | base64 -d; } > "$der"
+          base64 -d latest.json.sig > "$RUNNER_TEMP/latest.json.sig.bin"
+          openssl pkeyutl -verify -pubin -keyform DER -inkey "$der" -rawin -in latest.json \
+            -sigfile "$RUNNER_TEMP/latest.json.sig.bin"
       - name: Upload
         run: gh release upload "$TAG" SHA256SUMS* latest.json* --clobber

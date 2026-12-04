@@ -113,13 +113,19 @@ impl App {
         let mut trace = self.trace;
         let trace_env = std::env::var_os("POLYTUNNEL_TRACE").is_some();
         let undo = self.cleared.is_some();
-        let lines: Vec<(String, Level, String)> = self
-            .log
-            .iter()
+        // The lines to show, newest first, as positions in the log.
+        let shown: Vec<usize> = (0..self.log.len())
             .rev()
-            .filter(|l| !self.problems_only || matches!(l.level, Level::Warning | Level::Problem))
-            .map(|l| (l.time.clone(), l.level, l.text.clone()))
+            .filter(|&i| {
+                !self.problems_only || matches!(self.log[i].level, Level::Warning | Level::Problem)
+            })
             .collect();
+        let now_shown = (self.logged, self.log.len(), self.problems_only);
+        if self.activity_shown != now_shown {
+            self.activity_shown = now_shown;
+            self.activity_list.reset();
+        }
+        let (log, list) = (&self.log, &mut self.activity_list);
         let mut problems_only = self.problems_only;
         body(ui, "activity", |ui| {
             ui.add_space(4.0);
@@ -214,7 +220,7 @@ impl App {
                 });
             }
             ui.add_space(16.0);
-            if lines.is_empty() {
+            if shown.is_empty() {
                 widgets::help(
                     ui,
                     if problems_only {
@@ -231,8 +237,9 @@ impl App {
                 );
                 ui.add_space(4.0);
             }
-            for (time, level, text) in lines {
-                let (icon, ink) = match level {
+            list.ui_custom_layout(ui, shown.len(), |ui, i| {
+                let line = &log[shown[i]];
+                let (icon, ink) = match line.level {
                     Level::Info => (Icon::Dot, p.text3),
                     Level::Good => (Icon::Ok, p.green_text),
                     Level::Warning => (Icon::Warning, p.amber_text),
@@ -252,17 +259,18 @@ impl App {
                     ui.painter().text(
                         t.left_center(),
                         Align2::LEFT_CENTER,
-                        &time[..time.len().min(5)],
+                        &line.time[..line.time.len().min(5)],
                         theme::regular(12.0),
                         p.text3,
                     );
                     ui.add(
-                        egui::Label::new(egui::RichText::new(&text).size(14.0).color(p.text))
+                        egui::Label::new(egui::RichText::new(&line.text).size(14.0).color(p.text))
                             .wrap(),
                     );
                 });
                 ui.add_space(6.0);
-            }
+                1
+            });
         });
         self.problems_only = problems_only;
         for action in todo {

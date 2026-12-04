@@ -22,6 +22,8 @@ pub enum Icon {
     ChevronRight,
     ChevronDown,
     ChevronUp,
+    /// A chevron up over a chevron down: a field that opens a list to choose from.
+    Selector,
     Back,
     Plus,
     More,
@@ -49,6 +51,7 @@ pub enum Icon {
     Paste,
     Edit,
     Power,
+    Search,
 }
 
 /// One stroke of an icon, on the 20 × 20 grid.
@@ -151,6 +154,10 @@ pub fn parts(icon: Icon) -> Vec<Part> {
         Icon::ChevronRight => vec![open(&[(8.0, 5.0), (13.0, 10.0), (8.0, 15.0)])],
         Icon::ChevronDown => vec![open(&[(5.0, 8.0), (10.0, 13.0), (15.0, 8.0)])],
         Icon::ChevronUp => vec![open(&[(5.0, 12.0), (10.0, 7.0), (15.0, 12.0)])],
+        Icon::Selector => vec![
+            open(&[(6.0, 7.5), (10.0, 3.5), (14.0, 7.5)]),
+            open(&[(6.0, 12.5), (10.0, 16.5), (14.0, 12.5)]),
+        ],
         Icon::Back => vec![
             open(&[(16.0, 10.0), (4.5, 10.0)]),
             open(&[(9.0, 5.0), (4.0, 10.0), (9.0, 15.0)]),
@@ -337,6 +344,10 @@ pub fn parts(icon: Icon) -> Vec<Part> {
                 40,
             )),
         ],
+        Icon::Search => vec![
+            Part::Circle(p(8.8, 8.8), 5.3),
+            open(&[(12.7, 12.7), (16.7, 16.7)]),
+        ],
     }
 }
 
@@ -391,7 +402,7 @@ pub fn paint_width(painter: &Painter, rect: Rect, icon: Icon, color: Color32, wi
 mod tests {
     use super::*;
 
-    const ALL: [Icon; 35] = [
+    const ALL: [Icon; 37] = [
         Icon::Shield,
         Icon::ShieldCheck,
         Icon::Uac,
@@ -400,6 +411,7 @@ mod tests {
         Icon::ChevronRight,
         Icon::ChevronDown,
         Icon::ChevronUp,
+        Icon::Selector,
         Icon::Back,
         Icon::Plus,
         Icon::More,
@@ -427,6 +439,7 @@ mod tests {
         Icon::Paste,
         Icon::Edit,
         Icon::Power,
+        Icon::Search,
     ];
 
     #[test]

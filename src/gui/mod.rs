@@ -3,6 +3,7 @@
 
 pub mod agent;
 mod dialogs;
+mod frames;
 mod icons;
 mod integrations;
 mod notify;
@@ -42,8 +43,10 @@ const POLL_UNREACHABLE: Duration = Duration::from_secs(10);
 /// The kill switch is asked about once every this many status polls.
 const KILLSWITCH_EVERY: u32 = 4;
 
-/// The window's size by default and at least, in points.
-const WINDOW_SIZE: [f32; 2] = [380.0, 680.0];
+/// The window's size, in points. It is fixed (resizing an OpenGL window on Windows can't keep
+/// up with the mouse); a screen too short for it gets a shorter window, down to the minimum
+/// height, and the pages scroll.
+const WINDOW_SIZE: [f32; 2] = [380.0, 600.0];
 const WINDOW_MIN: [f32; 2] = [340.0, 520.0];
 
 /// Opens the window (or brings the open one to the front) and makes sure the tray agent runs.
@@ -92,17 +95,26 @@ pub fn run_window_with(connect: Option<String>) -> i32 {
         width: 48,
         height: 48,
     };
+    // The monitor it opens on: where it was, else the main one (its corner is at 0, 0).
+    let at = place.map_or((0.0, 0.0), |p| (p.x * p.scale, p.y * p.scale));
+    let (height, place) = prefs::fit(
+        WINDOW_SIZE[1],
+        WINDOW_MIN[1],
+        prefs::work_area_at(at.0, at.1),
+        place,
+    );
+    let size = [WINDOW_SIZE[0], height];
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(TITLE)
         .with_app_id("polytunnel")
         .with_icon(icon)
-        .with_inner_size(WINDOW_SIZE)
-        .with_min_inner_size(WINDOW_MIN)
+        .with_inner_size(size)
+        .with_min_inner_size(size)
+        .with_max_inner_size(size)
+        .with_resizable(false)
         .with_maximize_button(false);
     if let Some(place) = place {
-        viewport = viewport
-            .with_inner_size([place.width, place.height])
-            .with_position([place.x, place.y]);
+        viewport = viewport.with_position([place.x, place.y]);
     }
     let options = eframe::NativeOptions {
         viewport,
@@ -524,6 +536,17 @@ struct App {
     /// it.
     load_error: Option<String>,
     selected: Option<String>,
+    /// "Find a profile" in Home's profile menu (shown with more than a few profiles; cleared
+    /// when the menu closes).
+    profile_filter: String,
+    /// Home: scroll to this offset on the next frame (debug builds: `POLYTUNNEL_SCROLL`).
+    home_scroll: Option<f32>,
+    /// Home: scroll back to the top (smoothly) on the next frame.
+    home_to_top: bool,
+    /// Home: open the profile menu, ready to type into (Ctrl+F).
+    home_find: bool,
+    /// Home's pinned bar is showing.
+    home_bar: bool,
     editor: Option<Editor>,
     /// The form as it was opened, to notice unsaved changes.
     editor_initial: Option<Editor>,
@@ -536,6 +559,14 @@ struct App {
     prompt: Option<PromptUi>,
     browser: Option<BrowserUi>,
     log: VecDeque<LogLine>,
+    /// Lines logged since the window opened.
+    logged: u64,
+    /// Activity's list of log lines. Only the lines in view are laid out: wrapping all 500
+    /// again on every step of a resize takes longer than a frame.
+    activity_list: egui_virtual_list::VirtualList,
+    /// What the Activity list showed last (lines logged, lines kept, problems only); when it
+    /// changes, the list measures its lines again.
+    activity_shown: (u64, usize, bool),
     /// The page stack: Home at the bottom, the open page on top.
     pages: Vec<Page>,
     prefs: prefs::Prefs,
@@ -566,6 +597,10 @@ struct App {
     reconnect_started: Option<Instant>,
     /// Debug builds: a made-up status for screenshots (`POLYTUNNEL_STATE`); nothing is saved.
     fake: bool,
+    /// `POLYTUNNEL_FRAMES`: frame timings, to check how smoothly the window redraws.
+    frames: Option<frames::FrameLog>,
+    /// `POLYTUNNEL_SHOT` (debug builds): a screenshot once the window has settled.
+    shot: Option<frames::Shot>,
     /// The activity log shows only warnings and problems.
     problems_only: bool,
     /// A connection the tray asked for, started on the first frame.
@@ -579,7 +614,9 @@ struct App {
     autostart: bool,
     /// The troubleshooting trace switch.
     trace: bool,
-    link_status: String,
+    /// Which program receives GlobalProtect browser sign-in links (read from the registry
+    /// when the window opens, regains focus or changes it; not on every frame).
+    links: uri::Status,
     /// The kill switch, as last reported (`None` while the service cannot be asked).
     killswitch: Option<KillSwitchState>,
     /// A newer release the service can install.
@@ -608,15 +645,6 @@ fn load_profiles() -> (Profiles, Option<String>) {
             Profiles::default(),
             Some(format!("{}: {e}", path.display())),
         ),
-    }
-}
-
-fn link_status_text() -> String {
-    match uri::status() {
-        uri::Status::Polytunnel(_) => "Polytunnel handles GlobalProtect browser sign-ins.".into(),
-        uri::Status::Other(_) => "Another program handles GlobalProtect browser sign-ins.".into(),
-        uri::Status::NotRegistered => "No program handles GlobalProtect browser sign-ins.".into(),
-        uri::Status::Unsupported => String::new(),
     }
 }
 
@@ -753,6 +781,11 @@ impl App {
             profiles,
             load_error,
             selected,
+            profile_filter: debug_env("POLYTUNNEL_FIND").unwrap_or_default(),
+            home_scroll: debug_scroll(),
+            home_to_top: false,
+            home_find: debug_env("POLYTUNNEL_MENU").is_some(),
+            home_bar: false,
             editor: None,
             editor_initial: None,
             status: None,
@@ -762,6 +795,16 @@ impl App {
             prompt: None,
             browser: None,
             log: VecDeque::new(),
+            logged: 0,
+            activity_list: {
+                let mut list = egui_virtual_list::VirtualList::new();
+                // Not hidden while resizing (it would redraw flat out meanwhile), and the scroll
+                // offset stays as it is, as egui keeps it elsewhere.
+                list.hide_on_resize(None);
+                list.scroll_position_sync_on_resize(false);
+                list
+            },
+            activity_shown: (0, 0, false),
             pages: vec![Page::Home],
             prefs,
             place: None,
@@ -777,6 +820,8 @@ impl App {
             caption: None,
             reconnect_started: None,
             fake: fake.is_some(),
+            frames: frames::FrameLog::from_env(),
+            shot: frames::Shot::from_env(),
             problems_only: false,
             pending_connect,
             gateways: None,
@@ -787,7 +832,7 @@ impl App {
             confirm: None,
             autostart: autostart::enabled(),
             trace: crate::trace::enabled(),
-            link_status: link_status_text(),
+            links: uri::status(),
             killswitch: None,
             update: None,
             was_focused: true,
@@ -821,6 +866,9 @@ impl App {
 
     /// Opens `page` over the current one.
     fn go(&mut self, page: Page) {
+        if self.pages.len() == 1 {
+            self.profile_filter.clear();
+        }
         if self.page() != &page {
             self.pages.push(page);
         }
@@ -873,6 +921,7 @@ impl App {
         if self.log.len() >= LOG_LINES {
             self.log.pop_front();
         }
+        self.logged += 1;
         self.log.push_back(LogLine {
             time: clock(),
             level,
@@ -1212,7 +1261,7 @@ impl App {
             self.prompt = None;
             self.browser = None;
             // A browser sign-in may have registered Polytunnel for GlobalProtect links.
-            self.link_status = link_status_text();
+            self.links = uri::status();
         }
         if let Some(view) = &mut self.gateways
             && let Some(rx) = &view.pending
@@ -1564,6 +1613,20 @@ fn debug_state() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// Debug builds: Home opens scrolled this far (`POLYTUNNEL_SCROLL`, in points), for screenshots.
+fn debug_scroll() -> Option<f32> {
+    debug_env("POLYTUNNEL_SCROLL")?.parse().ok()
+}
+
+/// Debug builds: a screenshot switch (`POLYTUNNEL_MENU` opens Home's profile menu,
+/// `POLYTUNNEL_FIND` types into it).
+fn debug_env(name: &str) -> Option<String> {
+    if !cfg!(debug_assertions) {
+        return None;
+    }
+    std::env::var(name).ok()
+}
+
 fn debug_appearance() -> Option<prefs::Appearance> {
     if !cfg!(debug_assertions) {
         return None;
@@ -1575,9 +1638,21 @@ fn debug_appearance() -> Option<prefs::Appearance> {
     }
 }
 
-/// Made-up profiles for screenshots (example addresses only).
+/// Made-up profiles for screenshots (example addresses only); `POLYTUNNEL_SAMPLE=many` adds six
+/// more, to show a long list.
 fn sample_profiles() -> Profiles {
-    let text = r#"
+    sample_profiles_from(std::env::var("POLYTUNNEL_SAMPLE").as_deref() == Ok("many"))
+}
+
+fn sample_profiles_from(many: bool) -> Profiles {
+    let mut text = String::from(SAMPLE_PROFILES);
+    if many {
+        text.push_str(MORE_SAMPLE_PROFILES);
+    }
+    Profiles::parse(&text).unwrap_or_default()
+}
+
+const SAMPLE_PROFILES: &str = r#"
 [profile.Work]
 type = "global-protect"
 portal = "vpn.example.com"
@@ -1597,8 +1672,33 @@ username = "a.user"
 type = "global-protect"
 portal = "branch.example.org"
 "#;
-    Profiles::parse(text).unwrap_or_default()
-}
+
+const MORE_SAMPLE_PROFILES: &str = r#"
+[profile."Austin lab"]
+type = "fortinet-ipsec"
+server = "198.51.100.21"
+
+[profile."Berlin office"]
+type = "fortinet-ssl"
+server = "de.example.net"
+
+[profile.Chicago]
+type = "global-protect"
+portal = "chi.example.com"
+
+[profile."Customer A"]
+type = "fortinet-ssl"
+server = "vpn.example.org"
+backup-servers = ["vpn2.example.org"]
+
+[profile.London]
+type = "global-protect"
+portal = "uk.example.com"
+
+[profile.Singapore]
+type = "global-protect"
+portal = "sg.example.com"
+"#;
 
 impl App {
     /// Debug builds: shows a made-up connection state.
@@ -1968,7 +2068,13 @@ fn change_line(
 }
 
 impl eframe::App for App {
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if let Some(shot) = &mut self.shot {
+            shot.update(ctx);
+        }
+        if let Some(frames) = &mut self.frames {
+            frames.begin(frame.info().cpu_usage);
+        }
         if let Some(name) = self.pending_connect.take() {
             if self.busy() {
                 self.log_at(
@@ -2032,7 +2138,7 @@ impl eframe::App for App {
         let focused = ctx.input(|i| i.focused);
         if focused && !self.was_focused {
             self.autostart = autostart::enabled();
-            self.link_status = link_status_text();
+            self.links = uri::status();
         }
         self.was_focused = focused;
         // Where the window is, to open it there next time.
@@ -2108,6 +2214,9 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.prompts(&ctx);
         self.confirmations(&ctx);
+        if let Some(frames) = &mut self.frames {
+            frames.end(ctx.content_rect().width());
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -2160,6 +2269,11 @@ mod tests {
         for name in ["Work", "Office", "Lab", "Branch"] {
             assert!(profiles.get(name).is_some(), "{name}");
         }
+    }
+
+    #[test]
+    fn many_screenshot_profiles_parse() {
+        assert_eq!(sample_profiles_from(true).profiles.len(), 10);
     }
 
     #[test]

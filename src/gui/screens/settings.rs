@@ -54,8 +54,8 @@ impl App {
         let update = self.update.clone();
         let running_update = self.running.update;
         let service = self.status.clone();
-        let links = matches!(uri::status(), uri::Status::Polytunnel(_));
-        let links_supported = !self.link_status.is_empty();
+        let links = matches!(self.links, uri::Status::Polytunnel(_));
+        let links_supported = self.links != uri::Status::Unsupported;
         body(ui, "settings", |ui| {
             let p = widgets::pal(ui);
             // Protection
@@ -368,7 +368,7 @@ impl App {
                         Ok(()) => self.log("Polytunnel no longer receives browser sign-in links."),
                         Err(e) => self.log_at(Level::Problem, format!("Could not change it: {e}")),
                     }
-                    self.link_status = crate::gui::link_status_text();
+                    self.links = uri::status();
                 }
                 Do::Activity => self.go(Page::Activity),
                 Do::Source => {

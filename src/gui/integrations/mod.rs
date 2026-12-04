@@ -187,10 +187,17 @@ pub fn hosts_line(servers: &[String]) -> String {
     }
 }
 
-/// The line under a profile's name: `Fortinet SSL VPN · gw.example.net + 1 backup`.
+/// The line under a profile's name: `gw.example.net + 1 backup · Fortinet SSL VPN`. The server
+/// comes first: it tells profiles apart (the badge shows the VPN), so a narrow window cuts the
+/// type instead.
 pub fn profile_line(profile: &Profile) -> String {
     let (_, t) = of(profile);
-    format!("{} · {}", t.full_name, hosts_line(&servers(profile)))
+    let hosts = hosts_line(&servers(profile));
+    if hosts.is_empty() {
+        t.full_name.to_string()
+    } else {
+        format!("{hosts} · {}", t.full_name)
+    }
 }
 
 #[cfg(test)]

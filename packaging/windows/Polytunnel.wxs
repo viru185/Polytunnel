@@ -22,8 +22,11 @@
            Codepage="1252"
            Compressed="yes">
     <!-- IgnoreLanguage: versions up to 0.0.12 were language-neutral (0); without it the
-         Upgrade table would look only for language 1033 and miss them. -->
+         Upgrade table would look only for language 1033 and miss them.
+         AllowSameVersionUpgrades: a build of the same version (a test build, then the release)
+         replaces the installed one instead of installing beside it. -->
     <MajorUpgrade Schedule="afterInstallInitialize" IgnoreLanguage="yes"
+                  AllowSameVersionUpgrades="yes"
                   DowngradeErrorMessage="A newer version of Polytunnel is already installed." />
     <MediaTemplate EmbedCab="yes" />
 
@@ -37,10 +40,12 @@
 
     <UIRef Id="PolytunnelUI" />
 
-    <!-- Uninstalling (not upgrading) also stops the tray starting at sign-in: deletes the
-         uninstalling user's HKCU Run value, which the app or the Finish page wrote. -->
+    <!-- Uninstalling (not upgrading) also stops the tray starting at sign-in (deletes the
+         uninstalling user's HKCU Run value, which the app or the Finish page wrote) and removes
+         Polytunnel's per-user globalprotectcallback: link handler, so it no longer hides the
+         official GlobalProtect app's. -->
     <CustomAction Id="AutostartOff" Directory="INSTALLFOLDER"
-                  ExeCommand="&quot;[INSTALLFOLDER]polytunnelw.exe&quot; autostart off"
+                  ExeCommand="&quot;[INSTALLFOLDER]polytunnelw.exe&quot; uninstall-cleanup"
                   Execute="deferred" Impersonate="yes" Return="ignore" />
     <InstallExecuteSequence>
       <Custom Action="AutostartOff" Before="RemoveFiles"

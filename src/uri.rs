@@ -50,7 +50,16 @@ pub fn run(action: UriAction) -> i32 {
 /// Registers if needed. Returns a message to show the user, if anything changed or failed.
 pub fn ensure_registered() -> Option<String> {
     match status() {
-        Status::Polytunnel(_) | Status::Unsupported => None,
+        Status::Unsupported => None,
+        // Ours, maybe in an older form (the console program): bring it up to date quietly.
+        Status::Polytunnel(cmd) => {
+            if !imp::is_current(&cmd)
+                && let Err(e) = register()
+            {
+                crate::applog::write("WARN", &format!("cannot update the link handler: {e}"));
+            }
+            None
+        }
         Status::Other(_) | Status::NotRegistered => Some(match register() {
             Ok(()) => "Polytunnel now handles globalprotectcallback: links for your account \
                        (the official GlobalProtect app will not receive them; undo with \
@@ -61,26 +70,73 @@ pub fn ensure_registered() -> Option<String> {
     }
 }
 
+/// Removes the registration if it is Polytunnel's (uninstalling); another program's stays.
+pub fn unregister_if_ours() -> Result<(), String> {
+    match status() {
+        Status::Polytunnel(_) => unregister(),
+        _ => Ok(()),
+    }
+}
+
+/// The program links are handed to. On Windows that is the window program `polytunnelw.exe`
+/// next to this one when it is there, so no console window flashes up.
 #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
 fn exe() -> Result<String, String> {
-    std::env::current_exe()
+    crate::paths::gui_program()
         .map(|p| p.display().to_string())
-        .map_err(|e| format!("cannot find this program's path: {e}"))
+        .ok_or_else(|| "cannot find this program's path".to_string())
 }
 
 #[cfg(windows)]
 mod imp {
+    use std::path::Path;
+
     use super::{Status, exe};
     use crate::win::{Hive, reg_delete_tree, reg_get_string, reg_set_string};
 
     const KEY: &str = r"Software\Classes\globalprotectcallback";
     const COMMAND: &str = r"Software\Classes\globalprotectcallback\shell\open\command";
 
+    fn command() -> Result<String, String> {
+        Ok(format!("\"{}\" --callback \"%1\"", exe()?))
+    }
+
     pub fn register() -> Result<(), String> {
-        let command = format!("\"{}\" --callback \"%1\"", exe()?);
+        let command = command()?;
         reg_set_string(KEY, "", "URL:GlobalProtect login callback (Polytunnel)")?;
         reg_set_string(KEY, "URL Protocol", "")?;
         reg_set_string(COMMAND, "", &command)
+    }
+
+    /// Whether Polytunnel's registered `cmd` is the one it would write now.
+    pub fn is_current(cmd: &str) -> bool {
+        command().is_ok_and(|c| c.eq_ignore_ascii_case(cmd))
+    }
+
+    /// The program a registered command starts: its quoted first word, else its first word.
+    fn program(command: &str) -> &str {
+        let command = command.trim_start();
+        match command.strip_prefix('"') {
+            Some(rest) => rest.split('"').next().unwrap_or_default(),
+            None => command.split_whitespace().next().unwrap_or_default(),
+        }
+    }
+
+    /// Whether `command` starts one of the Polytunnel programs (the console or the window one)
+    /// in `dir`.
+    fn is_ours(command: &str, dir: &Path) -> bool {
+        let program = Path::new(program(command));
+        let lower = |p: &Path| {
+            p.to_string_lossy()
+                .to_ascii_lowercase()
+                .trim_end_matches(['\\', '/'])
+                .to_string()
+        };
+        let name = program
+            .file_name()
+            .map(|n| n.to_string_lossy().to_ascii_lowercase());
+        program.parent().is_some_and(|p| lower(p) == lower(dir))
+            && matches!(name.as_deref(), Some("polytunnel.exe" | "polytunnelw.exe"))
     }
 
     pub fn unregister() -> Result<(), String> {
@@ -89,9 +145,11 @@ mod imp {
     }
 
     pub fn status() -> Status {
-        let mine = exe().unwrap_or_default().to_ascii_lowercase();
+        let here = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
         if let Some(cmd) = reg_get_string(Hive::CurrentUser, COMMAND, "") {
-            return if !mine.is_empty() && cmd.to_ascii_lowercase().contains(&mine) {
+            return if here.is_some_and(|dir| is_ours(&cmd, &dir)) {
                 Status::Polytunnel(cmd)
             } else {
                 Status::Other(cmd)
@@ -100,6 +158,46 @@ mod imp {
         match reg_get_string(Hive::LocalMachine, COMMAND, "") {
             Some(cmd) => Status::Other(cmd),
             None => Status::NotRegistered,
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::path::Path;
+
+        use super::{is_ours, program};
+
+        const DIR: &str = r"C:\Program Files\Polytunnel";
+
+        #[test]
+        fn reads_the_program_out_of_a_command() {
+            assert_eq!(
+                program(r#""C:\Program Files\Polytunnel\polytunnelw.exe" --callback "%1""#),
+                r"C:\Program Files\Polytunnel\polytunnelw.exe"
+            );
+            assert_eq!(program(r"C:\Tools\gp.exe %1"), r"C:\Tools\gp.exe");
+        }
+
+        #[test]
+        fn both_polytunnel_programs_in_this_folder_are_ours() {
+            for cmd in [
+                r#""C:\Program Files\Polytunnel\polytunnelw.exe" --callback "%1""#,
+                r#""c:\program files\polytunnel\POLYTUNNEL.EXE" --callback "%1""#,
+            ] {
+                assert!(is_ours(cmd, Path::new(DIR)), "{cmd}");
+            }
+        }
+
+        #[test]
+        fn other_programs_and_other_folders_are_not() {
+            for cmd in [
+                r#""C:\Program Files\Palo Alto Networks\GlobalProtect\PanVcrediChecker.exe" "%1""#,
+                r#""C:\Old\Polytunnel\polytunnelw.exe" --callback "%1""#,
+                r#""C:\Program Files\Polytunnel\polytunnel-daemon.exe" "%1""#,
+                r#""C:\Program Files\Polytunnel\sub\polytunnelw.exe" --callback "%1""#,
+            ] {
+                assert!(!is_ours(cmd, Path::new(DIR)), "{cmd}");
+            }
         }
     }
 }
@@ -148,6 +246,10 @@ mod imp {
         Ok(())
     }
 
+    pub fn is_current(_cmd: &str) -> bool {
+        true
+    }
+
     pub fn status() -> Status {
         let current = Command::new("xdg-mime")
             .args(["query", "default", MIME])
@@ -173,6 +275,10 @@ mod imp {
 
     pub fn unregister() -> Result<(), String> {
         Ok(())
+    }
+
+    pub fn is_current(_cmd: &str) -> bool {
+        true
     }
 
     pub fn status() -> Status {
