@@ -46,7 +46,7 @@ const KILLSWITCH_EVERY: u32 = 4;
 /// The window's size, in points. It is fixed (resizing an OpenGL window on Windows can't keep
 /// up with the mouse); a screen too short for it gets a shorter window, down to the minimum
 /// height, and the pages scroll.
-const WINDOW_SIZE: [f32; 2] = [380.0, 680.0];
+const WINDOW_SIZE: [f32; 2] = [380.0, 600.0];
 const WINDOW_MIN: [f32; 2] = [340.0, 520.0];
 
 /// Opens the window (or brings the open one to the front) and makes sure the tray agent runs.
