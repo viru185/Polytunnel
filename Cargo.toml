@@ -186,7 +186,7 @@ toml = { version = "1.2.3", default-features = false, features = ["parse", "serd
 ureq = { version = "3.5.2", default-features = false, features = ["native-tls-no-default"] }
 widestring = "1.2.1"
 windows-service = "0.8.1"
-windows-sys = "0.61.2"
+windows-sys = "0.101.0"
 wmi = { version = "0.18.4", default-features = false }
 winit = { version = "0.30.13", default-features = false }
 zeroize = "1.9.2"
