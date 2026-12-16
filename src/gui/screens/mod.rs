@@ -2,6 +2,7 @@
 //! ([`super::App`]): Home, and the pages opened from it with a back arrow.
 
 mod activity;
+mod connection;
 mod editor;
 mod gateways;
 mod home;
@@ -12,7 +13,9 @@ use eframe::egui::{self, Color32, Margin, Mesh, Rect, Ui, pos2};
 
 /// A page's scrolling body: 16 points at the sides and the bottom.
 pub(super) fn body<R>(ui: &mut Ui, id: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
-    body_at(ui, id, None, add).0
+    // Debug builds: `POLYTUNNEL_PAGE_SCROLL` holds pages scrolled there, for screenshots.
+    let offset = crate::gui::debug_env("POLYTUNNEL_PAGE_SCROLL").and_then(|s| s.parse().ok());
+    body_at(ui, id, offset, add).0
 }
 
 /// Where a page's body is scrolled to, and the part of the window it shows.

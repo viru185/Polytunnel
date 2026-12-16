@@ -1,4 +1,4 @@
-//! The protocol between the user-side app and the privileged daemon (version 1).
+//! The protocol between the user-side app and the privileged daemon.
 //!
 //! Frames are a 4-byte big-endian length followed by that many bytes of JSON, at most
 //! [`MAX_FRAME`]. Every message is a typed enum with `deny_unknown_fields`; the daemon
@@ -11,15 +11,17 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::Secret;
+use crate::options::{MAX_RECONNECT, MAX_ROUTES, ProxyKind, check_mtu, parse_network};
 use crate::profile::{
     ClientOs, EapMethodName, IpsecTransport, LocalIdType, ModeConfigStyle, ServerAuthStyle,
     normalize_server, parse_ipv4_network, valid_host,
 };
 
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
-/// Largest frame accepted in either direction.
-pub const MAX_FRAME: usize = 64 * 1024;
+/// Largest frame accepted in either direction (a connect request may carry a CA bundle and
+/// a client certificate).
+pub const MAX_FRAME: usize = 256 * 1024;
 
 /// Windows named pipe: `\\.\pipe\polytunnel`.
 pub const PIPE_NAME: &str = "polytunnel";
@@ -85,7 +87,7 @@ pub struct KillSwitchSettings {
 #[serde(tag = "protocol", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Connect {
     GlobalProtect(Box<GpConnect>),
-    FortinetSsl(FortiConnect),
+    FortinetSsl(Box<FortiConnect>),
     FortinetIpsec(Box<IpsecConnect>),
 }
 
@@ -117,6 +119,8 @@ pub struct GpConnect {
     pub client: ClientFacts,
     /// Try ESP (UDP) before falling back to the TLS tunnel.
     pub allow_esp: bool,
+    #[serde(default)]
+    pub options: TunnelOptions,
 }
 
 /// A logged-in FortiGate SSL VPN session to bring up.
@@ -131,6 +135,8 @@ pub struct FortiConnect {
     /// The profile's trusted certificate, if it names one (see the profile's `server-cert`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_cert: Option<crate::pin::CertFingerprint>,
+    #[serde(default)]
+    pub options: TunnelOptions,
 }
 
 /// A FortiGate dial-up IPsec tunnel to negotiate (the daemon runs IKE itself).
@@ -176,10 +182,157 @@ pub struct IpsecConnect {
     pub remote_id: Option<String>,
     pub transport: IpsecTransport,
     pub tcp_port: u16,
+    /// Only `mtu`, `reconnect-for` and the routes apply to IPsec.
+    #[serde(default)]
+    pub options: TunnelOptions,
 }
 
 /// Largest CA bundle a connect request may carry.
 pub const MAX_CA_PEM: usize = 32 * 1024;
+
+/// Largest client certificate (with its key) a connect request may carry, as sent.
+pub const MAX_IDENTITY: usize = 48 * 1024;
+
+/// The profile's connection settings the service applies, already resolved by the app
+/// (app-wide defaults filled in, files read, the system proxy looked up).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
+pub struct TunnelOptions {
+    /// The tunnel's MTU instead of the server's.
+    pub mtu: Option<u16>,
+    /// Leave IPv6 out of the tunnel even when the server offers it.
+    pub no_ipv6: bool,
+    /// Seconds to keep reconnecting after a drop (unset: the service's default).
+    pub reconnect_for: Option<u32>,
+    /// Only these networks through the tunnel, instead of the server's list.
+    pub routes: Vec<String>,
+    /// Networks kept outside the tunnel, besides the server's.
+    pub exclude_routes: Vec<String>,
+    /// Reach the server through this proxy.
+    pub proxy: Option<ProxyServer>,
+    pub tls: TlsSettings,
+    /// Connect to this address instead of looking the server's name up.
+    pub server_ip: Option<std::net::IpAddr>,
+    /// The HTTP `User-Agent` to send instead of the protocol's own.
+    pub user_agent: Option<String>,
+}
+
+/// A proxy to reach a VPN server through.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct ProxyServer {
+    pub kind: ProxyKind,
+    pub host: String,
+    pub port: u16,
+    /// For a proxy that asks for a password (HTTP Basic, or SOCKS5 user name and password).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login: Option<ProxyLogin>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProxyLogin {
+    pub username: String,
+    pub password: Secret,
+}
+
+/// How TLS to the VPN server is checked, and what the client presents.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
+pub struct TlsSettings {
+    /// Root certificates (PEM) to trust besides the system's.
+    pub ca_pem: Option<String>,
+    /// Trust only `ca-pem`, not the system's roots.
+    pub ca_only: bool,
+    /// A client certificate to present.
+    pub identity: Option<ClientIdentity>,
+    /// Allow TLS 1.0 and 1.1.
+    pub legacy: bool,
+    /// The name sent in SNI and checked in the certificate instead of the server's.
+    pub sni: Option<String>,
+}
+
+impl TlsSettings {
+    /// Nothing differs from the system's usual checks.
+    pub fn is_plain(&self) -> bool {
+        *self == TlsSettings::default()
+    }
+}
+
+/// A client certificate and its private key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "format", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum ClientIdentity {
+    /// A PKCS#12 file, base64, and its password.
+    Pkcs12 { data: Secret, password: Secret },
+    /// A PEM certificate (chain) and an unencrypted PKCS#8 PEM key.
+    Pem { cert: String, key: Secret },
+}
+
+/// PEM text: printable ASCII and line breaks only.
+fn pem_text(text: &str, max: usize) -> bool {
+    text.len() <= max
+        && text
+            .bytes()
+            .all(|b| (0x20..0x7f).contains(&b) || b"\r\n\t".contains(&b))
+}
+
+impl TunnelOptions {
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(mtu) = self.mtu {
+            check(check_mtu(mtu).is_ok(), "MTU")?;
+        }
+        if let Some(seconds) = self.reconnect_for {
+            check((10..=MAX_RECONNECT).contains(&seconds), "reconnect time")?;
+        }
+        for list in [&self.routes, &self.exclude_routes] {
+            check(
+                list.len() <= MAX_ROUTES && list.iter().all(|n| parse_network(n).is_some()),
+                "routes",
+            )?;
+        }
+        if let Some(proxy) = &self.proxy {
+            check(valid_host(&proxy.host) && proxy.port != 0, "proxy")?;
+            if let Some(login) = &proxy.login {
+                check(
+                    printable(&login.username, 255)
+                        && !login.username.is_empty()
+                        && no_controls(login.password.expose(), 255),
+                    "proxy login",
+                )?;
+            }
+        }
+        if let Some(agent) = &self.user_agent {
+            check(!agent.is_empty() && printable(agent, 256), "user agent")?;
+        }
+        let tls = &self.tls;
+        if let Some(pem) = &tls.ca_pem {
+            check(pem_text(pem, MAX_CA_PEM), "CA certificate")?;
+        }
+        check(!tls.ca_only || tls.ca_pem.is_some(), "CA certificate")?;
+        if let Some(sni) = &tls.sni {
+            check(valid_host(sni), "TLS server name")?;
+        }
+        match &tls.identity {
+            Some(ClientIdentity::Pkcs12 { data, password }) => check(
+                !data.is_empty()
+                    && data.expose().len() <= MAX_IDENTITY
+                    && data
+                        .expose()
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b))
+                    && no_controls(password.expose(), 1024),
+                "client certificate",
+            )?,
+            Some(ClientIdentity::Pem { cert, key }) => check(
+                pem_text(cert, MAX_IDENTITY) && pem_text(key.expose(), MAX_IDENTITY),
+                "client certificate",
+            )?,
+            None => {}
+        }
+        Ok(())
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -406,7 +559,7 @@ impl Connect {
                 if let Some(v) = &gp.client.app_version {
                     check(printable(v, 32), "app version")?;
                 }
-                Ok(())
+                gp.options.validate()
             }
             Connect::FortinetSsl(forti) => {
                 check(printable(&forti.profile, 128), "profile name")?;
@@ -414,7 +567,8 @@ impl Connect {
                 check(
                     !forti.cookie.is_empty() && printable(forti.cookie.expose(), 4096),
                     "cookie",
-                )
+                )?;
+                forti.options.validate()
             }
             Connect::FortinetIpsec(c) => c.validate(),
         }
@@ -520,7 +674,8 @@ impl IpsecConnect {
             "DPD interval",
         )?;
         check(self.nat_keepalive <= 300, "NAT keepalive")?;
-        check(printable(&self.client_version, 64), "client version")
+        check(printable(&self.client_version, 64), "client version")?;
+        self.options.validate()
     }
 }
 
@@ -548,6 +703,7 @@ mod tests {
                 app_version: None,
             },
             allow_esp: true,
+            options: TunnelOptions::default(),
         }
     }
 
@@ -599,18 +755,85 @@ mod tests {
         assert!(bad(|c| c.authcookie = Secret::new("x".repeat(5000))));
         assert!(bad(|c| c.user = "line\nbreak".into()));
         assert!(bad(|c| c.preferred_ip = Some("not-an-ip".into())));
-        let forti = Connect::FortinetSsl(FortiConnect {
+        let forti = Connect::FortinetSsl(Box::new(FortiConnect {
             profile: "office".into(),
             server: "https://vpn.example.net:10443".into(),
             cookie: Secret::new("FAKE+cookie=="),
             server_cert: Some("0123456789abcdef".repeat(4).parse().unwrap()),
-        });
+            options: TunnelOptions::default(),
+        }));
         assert_eq!(forti.validate(), Ok(()));
         // A malformed fingerprint never gets past the frame decoder.
         let json = serde_json::to_string(&forti)
             .unwrap()
             .replace("sha256:0123", "sha256:zz23");
         assert!(serde_json::from_str::<Connect>(&json).is_err());
+    }
+
+    #[test]
+    fn tunnel_options_are_validated() {
+        let good = TunnelOptions {
+            mtu: Some(1300),
+            no_ipv6: true,
+            reconnect_for: Some(600),
+            routes: vec!["10.0.0.0/8".into(), "2001:db8::/32".into()],
+            exclude_routes: vec!["10.9.0.0/16".into()],
+            proxy: Some(ProxyServer {
+                kind: ProxyKind::Socks5,
+                host: "proxy.example.com".into(),
+                port: 1080,
+                login: Some(ProxyLogin {
+                    username: "a.user".into(),
+                    password: Secret::new("x"),
+                }),
+            }),
+            tls: TlsSettings {
+                ca_pem: Some(
+                    "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n".into(),
+                ),
+                ca_only: true,
+                identity: Some(ClientIdentity::Pkcs12 {
+                    data: Secret::new("MIIK+/=="),
+                    password: Secret::new("pw"),
+                }),
+                legacy: true,
+                sni: Some("vpn.example.com".into()),
+            },
+            server_ip: Some("192.0.2.1".parse().unwrap()),
+            user_agent: Some("Mozilla/5.0".into()),
+        };
+        assert_eq!(good.validate(), Ok(()));
+        let mut c = gp();
+        c.options = good.clone();
+        let json = serde_json::to_string(&Request::Connect {
+            connect: Connect::GlobalProtect(Box::new(c.clone())),
+            trace: false,
+        })
+        .unwrap();
+        assert!(json.contains("\"no-ipv6\":true"), "{json}");
+        assert_eq!(Connect::GlobalProtect(Box::new(c)).validate(), Ok(()));
+        let bad = |edit: fn(&mut TunnelOptions)| {
+            let mut o = good.clone();
+            edit(&mut o);
+            o.validate().is_err()
+        };
+        assert!(bad(|o| o.mtu = Some(100)));
+        assert!(bad(|o| o.reconnect_for = Some(1)));
+        assert!(bad(|o| o.routes.push("10.0.0.0/40".into())));
+        assert!(bad(|o| o.routes = vec!["10.0.0.0/8".into(); MAX_ROUTES + 1]));
+        assert!(bad(|o| o.proxy.as_mut().unwrap().host = "-x".into()));
+        assert!(bad(|o| o.user_agent = Some("a\r\nX: 1".into())));
+        assert!(bad(|o| o.tls.ca_pem = None));
+        assert!(bad(|o| o.tls.sni = Some("bad name".into())));
+        assert!(bad(|o| o.tls.identity = Some(ClientIdentity::Pkcs12 {
+            data: Secret::new("not base64!"),
+            password: Secret::new(""),
+        })));
+        assert!(bad(|o| o.tls.ca_pem = Some("A".repeat(MAX_CA_PEM + 1))));
+        // Old requests without options still decode.
+        let mut old = serde_json::to_value(gp()).unwrap();
+        old.as_object_mut().unwrap().remove("options");
+        assert_eq!(serde_json::from_value::<GpConnect>(old).unwrap(), gp());
     }
 
     fn ipsec() -> IpsecConnect {
@@ -643,6 +866,7 @@ mod tests {
             remote_id: None,
             transport: IpsecTransport::Udp,
             tcp_port: 443,
+            options: TunnelOptions::default(),
         }
     }
 

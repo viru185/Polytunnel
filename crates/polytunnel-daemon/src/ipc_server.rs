@@ -204,12 +204,13 @@ mod tests {
         );
         // An injected header in the cookie is refused before anything happens.
         let bad = Request::Connect {
-            connect: Connect::FortinetSsl(FortiConnect {
+            connect: Connect::FortinetSsl(Box::new(FortiConnect {
                 profile: "office".into(),
                 server: "https://vpn.example.net:10443".into(),
                 cookie: Secret::new("a\r\nX-Injected: 1"),
                 server_cert: None,
-            }),
+                options: Default::default(),
+            })),
             trace: false,
         };
         assert!(matches!(exchange(&endpoint, &bad), Response::Error { .. }));

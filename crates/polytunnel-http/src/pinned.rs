@@ -3,6 +3,10 @@
 //! that certificate is accepted. The check runs on the same connection right after the
 //! handshake, before anything is sent.
 //!
+//! The same TLS step also applies a profile's TLS settings ([`TlsSettings`]): its own root
+//! certificates (or only those), a client certificate, old TLS versions and a different
+//! server name.
+//!
 //! The ureq connector below uses ureq's `unversioned` transport API (pinned in Cargo.lock);
 //! it mirrors ureq's own native-tls connector with the pin check added.
 
@@ -11,7 +15,10 @@ use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
-use native_tls::{HandshakeError, TlsConnector, TlsStream};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use native_tls::{Certificate, HandshakeError, Identity, Protocol, TlsConnector, TlsStream};
+use polytunnel_core::ipc::{ClientIdentity, TlsSettings};
 use polytunnel_core::pin::CertFingerprint;
 use sha2::{Digest, Sha256};
 use ureq::unversioned::transport::{
@@ -29,13 +36,91 @@ pub fn fingerprint(der: &[u8]) -> CertFingerprint {
 /// A TLS connector: the system's checks, or, with a pin, only the pin (which
 /// [`check_pin`] must then verify right after the handshake).
 pub fn tls_connector(pin: Option<&CertFingerprint>) -> Result<TlsConnector, String> {
+    tls_connector_with(pin, &TlsSettings::default())
+}
+
+/// [`tls_connector`] with a profile's TLS settings. A pin still replaces every other check
+/// of the server's certificate.
+pub fn tls_connector_with(
+    pin: Option<&CertFingerprint>,
+    tls: &TlsSettings,
+) -> Result<TlsConnector, String> {
     let mut builder = TlsConnector::builder();
     if pin.is_some() {
         builder
             .danger_accept_invalid_certs(true)
             .danger_accept_invalid_hostnames(true);
+    } else {
+        if let Some(pem) = &tls.ca_pem {
+            let certs = pem_certificates(pem);
+            if certs.is_empty() {
+                return Err("the CA file holds no certificate".into());
+            }
+            for cert in certs {
+                let cert = Certificate::from_pem(cert.as_bytes())
+                    .map_err(|e| format!("cannot read the CA certificate: {e}"))?;
+                builder.add_root_certificate(cert);
+            }
+        }
+        if tls.ca_only {
+            builder.disable_built_in_roots(true);
+        }
+    }
+    if tls.legacy {
+        builder.min_protocol_version(Some(Protocol::Tlsv10));
+    }
+    if let Some(identity) = &tls.identity {
+        builder.identity(client_identity(identity)?);
     }
     builder.build().map_err(|e| e.to_string())
+}
+
+/// The name to send in SNI and check the certificate against: the profile's, else `host`.
+pub fn tls_name<'a>(host: &'a str, tls: &'a TlsSettings) -> &'a str {
+    tls.sni.as_deref().unwrap_or(host)
+}
+
+/// Each `-----BEGIN CERTIFICATE-----` block of a PEM bundle.
+pub fn pem_certificates(pem: &str) -> Vec<String> {
+    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+    const END: &str = "-----END CERTIFICATE-----";
+    let mut out = Vec::new();
+    let mut rest = pem;
+    while let Some(start) = rest.find(BEGIN) {
+        let Some(len) = rest[start..].find(END) else {
+            break;
+        };
+        let end = start + len + END.len();
+        out.push(format!("{}\n", &rest[start..end]));
+        rest = &rest[end..];
+    }
+    out
+}
+
+/// A client certificate for native-tls.
+pub fn client_identity(identity: &ClientIdentity) -> Result<Identity, String> {
+    match identity {
+        ClientIdentity::Pkcs12 { data, password } => {
+            let der = zeroize::Zeroizing::new(
+                STANDARD
+                    .decode(data.expose())
+                    .map_err(|_| "the certificate file is damaged".to_string())?,
+            );
+            Identity::from_pkcs12(&der, password.expose()).map_err(|e| {
+                format!("cannot open the certificate file (is the password right?): {e}")
+            })
+        }
+        ClientIdentity::Pem { cert, key } => {
+            Identity::from_pkcs8(cert.as_bytes(), key.expose().as_bytes()).map_err(|e| {
+                let hint = if cfg!(windows) {
+                    " (on Windows a PEM key must be RSA; a .p12 or .pfx file works with any key)"
+                } else {
+                    ""
+                };
+                format!("cannot use the certificate and its key: {e}{hint}")
+            })
+        }
+    }
 }
 
 /// Accepts the connection only if the server's certificate is the pinned one.
@@ -106,13 +191,15 @@ fn io_error(message: impl Into<String>) -> ureq::Error {
     ureq::Error::Io(io::Error::other(message.into()))
 }
 
-/// The pinned TLS step of a ureq connector chain (after TCP).
+/// The TLS step of a ureq connector chain (after TCP or the proxy): a pinned certificate,
+/// the profile's TLS settings, or both.
 #[derive(Debug)]
-pub(crate) struct PinnedTls {
-    pub pin: CertFingerprint,
+pub(crate) struct CustomTls {
+    pub pin: Option<CertFingerprint>,
+    pub tls: TlsSettings,
 }
 
-impl<In: Transport> Connector<In> for PinnedTls {
+impl<In: Transport> Connector<In> for CustomTls {
     type Out = Either<In, PinnedTlsTransport>;
 
     fn connect(
@@ -133,14 +220,17 @@ impl<In: Transport> Connector<In> for PinnedTls {
             .trim_start_matches('[')
             .trim_end_matches(']')
             .to_string();
-        let connector = tls_connector(Some(&self.pin)).map_err(io_error)?;
+        let connector = tls_connector_with(self.pin.as_ref(), &self.tls).map_err(io_error)?;
         let mut adapter = TransportAdapter::new(transport.boxed(), details.current_time.clone());
         adapter.set_timeout(details.timeout);
-        let stream = connector.connect(&host, adapter).map_err(|e| match e {
+        let name = tls_name(&host, &self.tls);
+        let stream = connector.connect(name, adapter).map_err(|e| match e {
             HandshakeError::Failure(e) => io_error(format!("TLS: {e}")),
             HandshakeError::WouldBlock(_) => io_error("the TLS handshake was interrupted"),
         })?;
-        check_pin(&stream, &self.pin).map_err(io_error)?;
+        if let Some(pin) = &self.pin {
+            check_pin(&stream, pin).map_err(io_error)?;
+        }
         let buffers = LazyBuffers::new(
             details.config.input_buffer_size(),
             details.config.output_buffer_size(),

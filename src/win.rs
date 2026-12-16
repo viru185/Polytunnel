@@ -330,3 +330,40 @@ pub fn small_icon_size() -> u32 {
             .unwrap_or(16)
     }
 }
+
+/// The Open dialog for one file; `filter`: pairs of (description, patterns like `*.pem;*.crt`).
+/// `None` when cancelled.
+pub fn pick_file(title: &str, filter: &[(&str, &str)]) -> Option<std::path::PathBuf> {
+    use windows_sys::Win32::UI::Controls::Dialogs::{
+        GetOpenFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR,
+        OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    };
+    let mut filter_text: Vec<u16> = Vec::new();
+    for (name, patterns) in filter {
+        filter_text.extend(name.encode_utf16());
+        filter_text.push(0);
+        filter_text.extend(patterns.encode_utf16());
+        filter_text.push(0);
+    }
+    filter_text.push(0);
+    let title = wide(title);
+    let mut file = vec![0u16; 4096];
+    // SAFETY: zeroed is a valid OPENFILENAMEW; every pointer set below outlives the call.
+    let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+    ofn.lStructSize = size_of::<OPENFILENAMEW>() as u32;
+    ofn.lpstrFilter = filter_text.as_ptr();
+    ofn.nFilterIndex = 1;
+    ofn.lpstrFile = file.as_mut_ptr();
+    ofn.nMaxFile = file.len() as u32;
+    ofn.lpstrTitle = title.as_ptr();
+    ofn.Flags =
+        OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY | OFN_NOCHANGEDIR;
+    // SAFETY: `ofn` is filled in as the API documents.
+    if unsafe { GetOpenFileNameW(&mut ofn) } == 0 {
+        return None;
+    }
+    let len = file.iter().position(|c| *c == 0).unwrap_or(file.len());
+    Some(std::path::PathBuf::from(String::from_utf16_lossy(
+        &file[..len],
+    )))
+}

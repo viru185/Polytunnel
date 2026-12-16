@@ -54,3 +54,5 @@ transport layer does the actual networking. That keeps every protocol testable w
 - [ADR 0002: TLS stack](adr/0002-tls-stack.md)
 - [ADR 0003: pure-Rust tunnels](adr/0003-pure-rust-tunnels.md)
 - [ADR 0004: Windows installer](adr/0004-windows-installer.md)
+- [ADR 0005: integrations](adr/0005-integrations.md)
+- [ADR 0006: saved secrets and connection settings](adr/0006-saved-secrets-and-connection-settings.md)

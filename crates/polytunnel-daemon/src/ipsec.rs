@@ -41,8 +41,8 @@ use tokio::time::timeout;
 use zeroize::Zeroizing;
 
 use crate::common::{
-    STEP_TIMEOUT, StatusCell, blocking, bring_up, conclude, connected_status, failed, set,
-    tunnel_ended, until_stopped,
+    STEP_TIMEOUT, StatusCell, apply_options, blocking, bring_up, conclude, connected_status,
+    failed, set, tunnel_ended, until_stopped,
 };
 use crate::packets::{self, Pump};
 use crate::{info, paths, warn};
@@ -553,7 +553,8 @@ impl Tunnel<'_> {
             .mode_config
             .as_ref()
             .ok_or("the IPsec SA came up before the address was assigned")?;
-        let config = tunnel_config(mc, IpAddr::V4(self.gateway), self.remote_network)?;
+        let mut config = tunnel_config(mc, IpAddr::V4(self.gateway), self.remote_network)?;
+        apply_options(&mut config, &self.c.options);
         let device = bring_up(&self.c.profile, &config, journal, system, self.status)?;
         let (pump, channels) = Pump::start(device, config.mtu).map_err(|e| e.to_string())?;
         self.status.set_counters(pump.counters());
@@ -847,6 +848,7 @@ mod tests {
             remote_id: None,
             transport: IpsecTransport::Udp,
             tcp_port: 443,
+            options: Default::default(),
         }
     }
 

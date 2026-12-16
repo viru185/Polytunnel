@@ -466,7 +466,9 @@ pub fn value_row(ui: &mut Ui, label: &str, value: &str, value_ink: Option<Color3
 pub fn fold_row(ui: &mut Ui, id: &str, title: &str, summary: &str, first: bool) -> bool {
     let p = pal(ui);
     let key = Id::unique(("fold", id));
-    let mut open = ui.data_mut(|d| *d.get_temp_mut_or(key, false));
+    // Debug builds: `POLYTUNNEL_OPEN` opens folds, for screenshots.
+    let start_open = super::debug_env("POLYTUNNEL_OPEN").is_some();
+    let mut open = ui.data_mut(|d| *d.get_temp_mut_or(key, start_open));
     let (rect, response) = row_frame(ui, 48.0, first, !open, Sense::click());
     if response.clicked() {
         open = !open;
@@ -1224,6 +1226,144 @@ pub fn check_row(
         }
     }
     response.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+/// A settings row with a choice on the right that opens a menu of `choices`. Returns the
+/// index picked.
+pub fn picker_row(
+    ui: &mut Ui,
+    title: &str,
+    desc: Option<&str>,
+    current: usize,
+    choices: &[String],
+    enabled: bool,
+    first: bool,
+) -> Option<usize> {
+    let mut picked = None;
+    let label = choices.get(current).cloned().unwrap_or_default();
+    setting_row(ui, title, desc, first, |ui| {
+        ui.add_enabled_ui(enabled, |ui| {
+            let opened = picker_button(ui, &label);
+            egui::Popup::menu(&opened).width(200.0).show(|ui| {
+                for (i, choice) in choices.iter().enumerate() {
+                    if menu_choice(ui, choice, i == current) {
+                        picked = Some(i);
+                        ui.close();
+                    }
+                }
+            });
+        });
+    });
+    picked
+}
+
+/// The small button showing a picker's current choice, with a selector mark.
+fn picker_button(ui: &mut Ui, label: &str) -> Response {
+    let p = pal(ui);
+    let enabled = ui.is_enabled();
+    let font = theme::regular(14.0);
+    let w = (text_width(ui, label, font.clone()) + 12.0 + 8.0 + 16.0 + 8.0).min(160.0);
+    let (rect, response) = ui.allocate_exact_size(vec2(w, 32.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        painter.rect(
+            rect,
+            CornerRadius::same(8),
+            p.surface2,
+            Stroke::new(1.0, p.line_strong),
+            StrokeKind::Inside,
+        );
+        if enabled && response.hovered() {
+            painter.rect_filled(rect, CornerRadius::same(8), p.hover);
+        }
+        let ink = if enabled { p.text } else { p.text_disabled };
+        let text_rect = Rect::from_min_max(
+            pos2(rect.left() + 12.0, rect.top()),
+            pos2(rect.right() - 28.0, rect.bottom()),
+        );
+        let galley = painter.layout_no_wrap(label.to_string(), font, ink);
+        painter.with_clip_rect(text_rect).galley(
+            pos2(text_rect.left(), rect.center().y - galley.size().y / 2.0),
+            galley,
+            ink,
+        );
+        icons::paint(
+            painter,
+            Rect::from_min_size(
+                pos2(rect.right() - 24.0, rect.center().y - 8.0),
+                vec2(16.0, 16.0),
+            ),
+            Icon::Selector,
+            if enabled { p.text2 } else { p.text_disabled },
+        );
+        focus_ring(ui, rect, 8.0, false, &response);
+    }
+    if enabled {
+        response.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        response
+    }
+}
+
+/// One entry of a picker's menu, with a check on the current one.
+fn menu_choice(ui: &mut Ui, text: &str, current: bool) -> bool {
+    let p = pal(ui);
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(ui.available_width().max(184.0), 36.0), Sense::click());
+    if response.hovered() || response.has_focus() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(4), p.surface3);
+    }
+    if current {
+        icons::paint(
+            ui.painter(),
+            Rect::from_min_size(rect.left_center() + vec2(12.0, -8.0), vec2(16.0, 16.0)),
+            Icon::Check,
+            p.accent,
+        );
+    }
+    ui.painter().text(
+        rect.left_center() + vec2(40.0, 0.0),
+        Align2::LEFT_CENTER,
+        text,
+        theme::regular(14.0),
+        p.text,
+    );
+    response.on_hover_cursor(CursorIcon::PointingHand).clicked()
+}
+
+/// A checkbox with its label; the whole label is the target. True when it was flipped.
+pub fn checkbox(ui: &mut Ui, checked: &mut bool, label: &str) -> bool {
+    let p = pal(ui);
+    let font = theme::regular(14.0);
+    let w = 20.0 + 10.0 + text_width(ui, label, font.clone());
+    let (rect, response) = ui.allocate_exact_size(vec2(w, 28.0), Sense::click());
+    if response.clicked() {
+        *checked = !*checked;
+    }
+    if ui.is_rect_visible(rect) {
+        let b = Rect::from_min_size(pos2(rect.left(), rect.center().y - 10.0), vec2(20.0, 20.0));
+        if *checked {
+            ui.painter().rect_filled(b, CornerRadius::same(4), p.accent);
+            icons::paint(ui.painter(), b.shrink(2.0), Icon::Check, p.accent_ink);
+        } else {
+            ui.painter().rect_stroke(
+                b,
+                CornerRadius::same(4),
+                Stroke::new(1.5, p.control_line),
+                StrokeKind::Inside,
+            );
+        }
+        ui.painter().text(
+            pos2(b.right() + 10.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            label,
+            font,
+            p.text,
+        );
+        focus_ring(ui, b, 4.0, false, &response);
+    }
+    response.on_hover_cursor(CursorIcon::PointingHand).clicked()
 }
 
 // ---------------------------------------------------------------------------------------------

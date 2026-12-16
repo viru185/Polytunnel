@@ -1,6 +1,7 @@
 //! Connecting from the window: the login and the service hand-off run on a background thread;
 //! every question (password, code, browser login) comes to the window as a [`Prompt`].
 
+use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -9,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use polytunnel_core::Secret;
 use polytunnel_core::ipc;
+use polytunnel_core::options::{ConnectionOptions, OtpKind, OtpToken};
 use polytunnel_core::pin::CertFingerprint;
 use polytunnel_core::profile::{
     FortinetIpsecProfile, FortinetSslProfile, GlobalProtectProfile, Profile, normalize_server,
@@ -19,13 +21,23 @@ use polytunnel_gp::flow::{self, LoginOptions, PasswordPrompt, PortalSession, Pro
 use polytunnel_gp::portal::Gateway;
 use polytunnel_gp::prelogin::{Interface, SamlRequest};
 use polytunnel_gp::sso::{self, SsoResult};
-use polytunnel_http::CertInfo;
+use polytunnel_http::{CertInfo, Reach};
 
 use crate::auth::Trust;
+use crate::connections::{self, ConnectionDefaults, Prepared};
 use crate::gateways::{self, GatewayPrefs};
-use crate::{browser, callback, connect, ipsec, sysinfo, uri};
+use crate::keychain::{self, Item, Keychain};
+use crate::{browser, callback, connect, ipsec, otp, sysinfo, uri};
 
 const SSO_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// What the sign-in dialog answers.
+pub struct Credentials {
+    pub username: String,
+    pub password: Secret,
+    /// "Save password" was ticked.
+    pub save: bool,
+}
 
 /// A question for the user.
 pub enum Prompt {
@@ -35,7 +47,10 @@ pub enum Prompt {
         username_label: String,
         password_label: String,
         username: Option<String>,
-        reply: Sender<Option<(String, Secret)>>,
+        /// The "Save password" box and whether it starts ticked; `None`: no box (nothing
+        /// can be saved).
+        save: Option<bool>,
+        reply: Sender<Option<Credentials>>,
     },
     /// One hidden value: a verification code, a pre-shared key, ...
     Code {
@@ -86,6 +101,18 @@ pub enum Event {
         profile: String,
         gateway: String,
         fingerprint: CertFingerprint,
+    },
+    /// The password was saved in (`save`) or removed from the keychain: the window records
+    /// that in the profile, with the username when the profile had none.
+    SavePassword {
+        profile: String,
+        username: Option<String>,
+        save: bool,
+    },
+    /// A counter-based authenticator code was used: the profile's counter moves on.
+    OtpCounter {
+        profile: String,
+        counter: u64,
     },
     Finished(Result<String, String>),
 }
@@ -141,10 +168,14 @@ fn run(
 ) -> Result<String, String> {
     // Fail early if the service is missing, before any login.
     connect::status()?;
+    let defaults = connections::load_defaults();
+    let keychain = keychain::native();
+    let secrets = SignIn::new(name, profile.options(), &*keychain, events)
+        .with_username(profile.username().map(str::to_string));
     let request = match profile {
-        Profile::GlobalProtect(p) => login_gp(name, p, events, cancel)?,
-        Profile::FortinetSsl(p) => login_fortinet(name, p, events)?,
-        Profile::FortinetIpsec(p) => ipsec_request(name, p, events)?,
+        Profile::GlobalProtect(p) => login_gp(name, p, events, cancel, &defaults, &secrets)?,
+        Profile::FortinetSsl(p) => login_fortinet(name, p, events, &defaults, &secrets)?,
+        Profile::FortinetIpsec(p) => ipsec_request(name, p, events, &defaults, &secrets)?,
     };
     if cancel.load(Ordering::SeqCst) {
         return Err("cancelled".into());
@@ -154,9 +185,203 @@ fn run(
     let status = connect::wait_connected(
         &|| cancel.load(Ordering::SeqCst),
         &mut |_| {},
-        &mut |prompt| answer_prompt(prompt, events),
+        &mut |prompt| {
+            // A one-field question is the code the token gives: answered once by itself.
+            if let [field] = prompt.fields.as_slice()
+                && let Some(code) = secrets.code()
+            {
+                events.progress(format!(
+                    "Answering '{}' with the saved token...",
+                    field.label
+                ));
+                return Ok(vec![code]);
+            }
+            answer_prompt(prompt, events)
+        },
     )?;
+    secrets.signed_in();
     Ok(connect::describe(&status))
+}
+
+/// The profile's saved secrets for one sign-in: the saved password (used once, without
+/// asking), the authenticator token (fills one code question by itself), and whether to save
+/// what the user types.
+struct SignIn<'a> {
+    name: &'a str,
+    keychain: &'a dyn Keychain,
+    events: &'a Notifier,
+    /// The saved password, until it is used.
+    saved: RefCell<Option<Secret>>,
+    /// The saved password was sent.
+    used_saved: RefCell<bool>,
+    profile_saves: bool,
+    profile_username: Option<String>,
+    /// The "Save password" box (`None`: no keychain to save in).
+    save_box: Option<bool>,
+    /// What the user typed and whether to save it, for after a successful sign-in.
+    typed: RefCell<Option<(String, Secret, bool)>>,
+    token: RefCell<Option<(Secret, OtpToken)>>,
+}
+
+impl<'a> SignIn<'a> {
+    fn new(
+        name: &'a str,
+        o: &ConnectionOptions,
+        keychain: &'a dyn Keychain,
+        events: &'a Notifier,
+    ) -> Self {
+        let can_save = keychain.available().is_ok();
+        let saved = (o.save_password && can_save)
+            .then(|| keychain::load(keychain, name, Item::Password))
+            .flatten();
+        let token = o
+            .otp
+            .clone()
+            .and_then(|t| keychain::load(keychain, name, Item::Otp).map(|s| (s, t)));
+        SignIn {
+            name,
+            keychain,
+            events,
+            saved: RefCell::new(saved),
+            used_saved: RefCell::new(false),
+            profile_saves: o.save_password,
+            profile_username: None,
+            save_box: can_save.then_some(o.save_password),
+            typed: RefCell::new(None),
+            token: RefCell::new(token),
+        }
+    }
+
+    fn with_username(mut self, username: Option<String>) -> Self {
+        self.profile_username = username.filter(|u| !u.trim().is_empty());
+        self
+    }
+
+    /// The saved password for `username` (the profile's), the first time only.
+    fn saved_for(&self, username: Option<&str>) -> Option<(String, Secret)> {
+        let username = username.filter(|u| !u.trim().is_empty())?.to_string();
+        let password = self.saved.borrow_mut().take()?;
+        *self.used_saved.borrow_mut() = true;
+        Some((username, password))
+    }
+
+    /// Asks in the sign-in dialog; remembers the answer to save it after signing in.
+    fn ask(
+        &self,
+        title: String,
+        message: Option<String>,
+        labels: (&str, &str),
+        username: Option<String>,
+    ) -> Option<(String, Secret)> {
+        let (reply, answer) = mpsc::channel();
+        self.events.send(Event::Prompt(Prompt::Credentials {
+            title,
+            message,
+            username_label: labels.0.to_string(),
+            password_label: labels.1.to_string(),
+            username,
+            save: self.save_box,
+            reply,
+        }));
+        let typed = answer.recv().ok().flatten()?;
+        *self.typed.borrow_mut() = Some((
+            typed.username.clone(),
+            Secret::new(typed.password.expose()),
+            typed.save,
+        ));
+        Some((typed.username, typed.password))
+    }
+
+    /// The server turned the sign-in down: a saved password that was sent is wrong now.
+    /// Returns the message for asking again.
+    fn rejected(&self) -> String {
+        if std::mem::take(&mut *self.used_saved.borrow_mut()) {
+            let _ = keychain::remove(self.keychain, self.name, Item::Password);
+            "!Your saved password wasn't accepted. Enter the new one.".into()
+        } else {
+            "!That username or password wasn't accepted. Check them and try again.".into()
+        }
+    }
+
+    /// The token's code, the first time only.
+    fn code(&self) -> Option<Secret> {
+        let (secret, token) = self.token.borrow_mut().take()?;
+        match otp::code_now(&secret, &token) {
+            Ok(code) => {
+                if token.kind == OtpKind::Hotp {
+                    self.events.send(Event::OtpCounter {
+                        profile: self.name.to_string(),
+                        counter: token.counter + 1,
+                    });
+                }
+                Some(Secret::new(code))
+            }
+            Err(e) => {
+                self.events
+                    .progress(format!("The saved authenticator token can't be used: {e}"));
+                None
+            }
+        }
+    }
+
+    /// After a successful sign-in: saves (or forgets) the password the user typed.
+    fn signed_in(&self) {
+        let Some((username, password, save)) = self.typed.borrow_mut().take() else {
+            return;
+        };
+        if self.save_box.is_none() {
+            return;
+        }
+        let username = self
+            .profile_username
+            .is_none()
+            .then(|| username.trim().to_string())
+            .filter(|u| !u.is_empty());
+        if save {
+            match keychain::store(self.keychain, self.name, Item::Password, &password) {
+                Ok(()) => self.events.send(Event::SavePassword {
+                    profile: self.name.to_string(),
+                    username,
+                    save: true,
+                }),
+                Err(e) => self
+                    .events
+                    .progress(format!("The password could not be saved: {e}")),
+            }
+        } else if self.profile_saves {
+            let _ = keychain::remove(self.keychain, self.name, Item::Password);
+            self.events.send(Event::SavePassword {
+                profile: self.name.to_string(),
+                username: None,
+                save: false,
+            });
+        }
+    }
+}
+
+/// The profile's connection settings, asking for the client certificate's password when it
+/// has one that isn't saved.
+fn prepare(
+    name: &str,
+    host: &str,
+    o: &ConnectionOptions,
+    defaults: &ConnectionDefaults,
+    keychain: &dyn Keychain,
+    events: &Notifier,
+) -> Result<Prepared, String> {
+    let password = if connections::needs_cert_password(name, o, keychain) {
+        Some(
+            ask_hidden(
+                events,
+                "Certificate password".into(),
+                format!("The password of {name}'s sign-in certificate."),
+            )
+            .ok_or("cancelled")?,
+        )
+    } else {
+        None
+    };
+    connections::prepare(name, host, o, defaults, keychain, password)
 }
 
 /// Asks one hidden value in the window; `None` when the user cancels.
@@ -215,8 +440,11 @@ fn ipsec_request(
     name: &str,
     p: &FortinetIpsecProfile,
     events: &Notifier,
+    defaults: &ConnectionDefaults,
+    secrets: &SignIn,
 ) -> Result<ipc::Connect, String> {
     let server = ipsec::server_host(p)?;
+    let options = ipsec::tunnel_options(&p.options, defaults)?;
     let psk = if ipsec::needs_psk(p) {
         ask_hidden(
             events,
@@ -228,21 +456,23 @@ fn ipsec_request(
         Secret::new("")
     };
     let xauth = if ipsec::needs_login(p) {
-        let (reply, answer) = mpsc::channel();
-        events.send(Event::Prompt(Prompt::Credentials {
-            title: format!("Sign in to {server}"),
-            message: None,
-            username_label: "Username".into(),
-            password_label: "Password".into(),
-            username: p.username.clone(),
-            reply,
-        }));
-        Some(answer.recv().ok().flatten().ok_or("cancelled")?)
+        let saved = secrets.saved_for(p.username.as_deref());
+        Some(match saved {
+            Some(login) => login,
+            None => secrets
+                .ask(
+                    format!("Sign in to {server}"),
+                    None,
+                    ("Username", "Password"),
+                    p.username.clone(),
+                )
+                .ok_or("cancelled")?,
+        })
     } else {
         None
     };
     events.progress(format!("Negotiating IPsec with {server}..."));
-    ipsec::connect_request(name.to_string(), p, ipsec::Secrets { psk, xauth })
+    ipsec::connect_request(name.to_string(), p, ipsec::Secrets { psk, xauth }, options)
 }
 
 fn login_gp(
@@ -250,8 +480,22 @@ fn login_gp(
     p: &GlobalProtectProfile,
     events: &Notifier,
     cancel: &AtomicBool,
+    defaults: &ConnectionDefaults,
+    secrets: &SignIn,
 ) -> Result<ipc::Connect, String> {
-    let client = sysinfo::client_info(p.client_os, p.client_version.clone());
+    let portal_host = polytunnel_core::profile::host_of(&p.portal);
+    let prepared = prepare(
+        name,
+        &portal_host,
+        &p.options,
+        defaults,
+        secrets.keychain,
+        events,
+    )?;
+    let mut client = sysinfo::client_info(p.client_os, p.client_version.clone());
+    if let Some(name) = p.options.hostname.clone().filter(|h| !h.trim().is_empty()) {
+        client.computer = name;
+    }
     let options = LoginOptions {
         portal: p.portal.clone(),
         username: p.username.clone(),
@@ -261,6 +505,9 @@ fn login_gp(
     let mut prompter = GuiPrompter {
         events,
         cancel,
+        secrets,
+        rejected_message: None,
+        answered: false,
         embedded: p.embedded_login == Some(true),
         listener: None,
         prefs: GatewayPrefs {
@@ -269,13 +516,22 @@ fn login_gp(
             method: p.probe.unwrap_or_default(),
         },
     };
-    let result = flow::login(
-        &crate::trace::transport(None),
-        &client,
-        &options,
-        &mut prompter,
-    )
-    .map_err(|e| e.to_string())?;
+    let transport =
+        crate::trace::transport_reach(&Reach::new(None, &prepared.options, &portal_host));
+    // A rejected sign-in asks again (up to three times) with the reason in the dialog.
+    let mut tries = 0;
+    let result = loop {
+        tries += 1;
+        match flow::login(&transport, &client, &options, &mut prompter) {
+            Ok(result) => break result,
+            Err(e) if tries < 3 && rejected(&e.to_string()) => {
+                events.progress(format!("The portal rejected the sign-in: {e}"));
+                prompter.rejected_message = Some(secrets.rejected());
+                prompter.answered = false;
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    };
     let version = polytunnel_gp::client::announced_version(
         p.client_version.as_deref(),
         result.config.version.as_deref(),
@@ -285,6 +541,7 @@ fn login_gp(
         client,
         result.session,
         version,
+        &prepared,
     ))
 }
 
@@ -292,32 +549,53 @@ fn login_fortinet(
     name: &str,
     p: &FortinetSslProfile,
     events: &Notifier,
+    defaults: &ConnectionDefaults,
+    secrets: &SignIn,
 ) -> Result<ipc::Connect, String> {
     let first = normalize_server(&p.server).map_err(|e| e.to_string())?;
     // A rejected sign-in asks again (up to three times) with the reason in the dialog.
     let host = first.trim_start_matches("https://").to_string();
+    let bare_host = polytunnel_core::profile::host_of(&first);
+    let prepared = prepare(
+        name,
+        &bare_host,
+        &p.options,
+        defaults,
+        secrets.keychain,
+        events,
+    )?;
     let mut message: Option<String> = Some(host);
     let mut username_shown = p.username.clone();
     let mut tries = 0;
+    let mut strict_refusal: Option<String> = None;
     let session = loop {
         tries += 1;
-        let (reply, answer) = mpsc::channel();
-        events.send(Event::Prompt(Prompt::Credentials {
-            title: format!("Sign in to {name}"),
-            message: message.clone(),
-            username_label: "Username".into(),
-            password_label: "Password".into(),
-            username: username_shown.clone(),
-            reply,
-        }));
-        let (username, password) = answer.recv().ok().flatten().ok_or("cancelled")?;
+        let (username, password) = match secrets.saved_for(username_shown.as_deref()) {
+            Some(login) => login,
+            None => secrets
+                .ask(
+                    format!("Sign in to {name}"),
+                    message.clone(),
+                    ("Username", "Password"),
+                    username_shown.clone(),
+                )
+                .ok_or("cancelled")?,
+        };
         username_shown = Some(username.clone());
         let outcome = crate::auth::forti_login_any(
             p,
             &username,
             &password,
+            &prepared.options,
             &mut |line| events.progress(line),
             &mut |gateway, info, previous| {
+                if defaults.strict_certificates {
+                    strict_refusal = Some(format!(
+                        "the certificate of {gateway} is not trusted, and Settings > Only \
+                         trust known certificates is on"
+                    ));
+                    return Trust::Cancel;
+                }
                 let (reply, answer) = mpsc::channel();
                 events.send(Event::Prompt(Prompt::Certificate {
                     server: gateway.to_string(),
@@ -329,6 +607,14 @@ fn login_fortinet(
                 answer.recv().unwrap_or(Trust::Cancel)
             },
             &mut |challenge| {
+                let push = challenge
+                    .token_info
+                    .as_deref()
+                    .is_some_and(|t| t.contains("push"));
+                if !push && let Some(code) = secrets.code() {
+                    events.progress("Answering the code question with the saved token...");
+                    return Ok(code);
+                }
                 let (reply, answer) = mpsc::channel();
                 let mut message = challenge
                     .message
@@ -360,11 +646,9 @@ fn login_fortinet(
             Ok(session) => break session,
             Err(e) if tries < 3 && rejected(&e) => {
                 events.progress(format!("The gateway rejected the sign-in: {e}"));
-                message = Some(
-                    "!That username or password wasn't accepted. Check them and try again.".into(),
-                );
+                message = Some(secrets.rejected());
             }
-            Err(e) => return Err(e),
+            Err(e) => return Err(strict_refusal.take().unwrap_or(e)),
         }
     };
     Ok(connect::forti_connect(
@@ -372,6 +656,7 @@ fn login_fortinet(
         session.base,
         session.cookie,
         session.pin,
+        prepared.options,
     ))
 }
 
@@ -386,6 +671,11 @@ fn rejected(error: &str) -> bool {
 struct GuiPrompter<'a> {
     events: &'a Notifier,
     cancel: &'a AtomicBool,
+    secrets: &'a SignIn<'a>,
+    /// Why the last sign-in was turned down, for the next password question.
+    rejected_message: Option<String>,
+    /// A password went in already in this sign-in (a question after it is a challenge).
+    answered: bool,
     /// Sign in in the embedded login window instead of the browser.
     embedded: bool,
     listener: Option<callback::Listener>,
@@ -463,20 +753,35 @@ impl Prompter for GuiPrompter<'_> {
         server: &str,
         prompt: &PasswordPrompt,
     ) -> Result<(String, Secret), GpError> {
-        let (reply, answer) = mpsc::channel();
-        self.events.send(Event::Prompt(Prompt::Credentials {
-            title: format!(
-                "Sign in to the {} {}",
-                iface.label(),
-                server.trim_start_matches("https://")
-            ),
-            message: prompt.message.clone(),
-            username_label: prompt.username_label.clone(),
-            password_label: prompt.password_label.clone(),
-            username: prompt.username.clone(),
-            reply,
-        }));
-        answer.recv().ok().flatten().ok_or(GpError::Cancelled)
+        let rejected = self.rejected_message.take();
+        // A question with its own message after the password went in is a challenge (a
+        // one-time code): the saved token answers it once.
+        if rejected.is_none()
+            && prompt.message.is_some()
+            && self.answered
+            && let Some(username) = prompt.username.clone()
+            && let Some(code) = self.secrets.code()
+        {
+            return Ok((username, code));
+        }
+        self.answered = true;
+        if rejected.is_none()
+            && let Some(login) = self.secrets.saved_for(prompt.username.as_deref())
+        {
+            return Ok(login);
+        }
+        self.secrets
+            .ask(
+                format!(
+                    "Sign in to the {} {}",
+                    iface.label(),
+                    server.trim_start_matches("https://")
+                ),
+                rejected.or_else(|| prompt.message.clone()),
+                (&prompt.username_label, &prompt.password_label),
+                prompt.username.clone(),
+            )
+            .ok_or(GpError::Cancelled)
     }
 
     fn progress(&mut self, message: &str) {
