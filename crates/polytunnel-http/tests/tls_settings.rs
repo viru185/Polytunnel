@@ -48,6 +48,9 @@ fn ca_and_server(client_auth: bool) -> TestCa {
         .push(rcgen::DnType::CommonName, "a.user");
     let client_cert = client_params.signed_by(&client_key, &ca).unwrap();
 
+    // rustls 0.23.48 deprecated its ring provider for lacking post-quantum key exchange;
+    // Polytunnel stays on ring rather than adding aws-lc-rs and its C build.
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let builder = rustls::ServerConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS12])

@@ -59,6 +59,9 @@ impl Ttls {
         let roots = RootCertStore {
             roots: trust.anchors().to_vec(),
         };
+        // rustls 0.23.48 deprecated its ring provider for lacking post-quantum key exchange;
+        // Polytunnel stays on ring rather than adding aws-lc-rs and its C build.
+        #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let config = ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS12])
@@ -190,6 +193,9 @@ mod tests {
             .unwrap()
             .signed_by(&key, &ca)
             .unwrap();
+        // rustls 0.23.48 deprecated its ring provider for lacking post-quantum key exchange;
+        // Polytunnel stays on ring rather than adding aws-lc-rs and its C build.
+        #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let config = ServerConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS12])
