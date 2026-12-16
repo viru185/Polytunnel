@@ -231,7 +231,7 @@ fn visuals(p: &Palette, theme: Theme) -> Visuals {
     v.extreme_bg_color = p.surface2;
     v.text_edit_bg_color = Some(p.surface2);
     v.faint_bg_color = p.surface2;
-    v.code_bg_color = p.surface2;
+    v.code.bg_color = p.surface2;
     v.window_stroke = Stroke::new(1.0, p.line_strong);
     v.window_corner_radius = CornerRadius::same(16);
     v.menu_corner_radius = CornerRadius::same(8);
@@ -254,7 +254,8 @@ fn visuals(p: &Palette, theme: Theme) -> Visuals {
     v.selection.bg_fill = p.accent_soft;
     v.selection.stroke = Stroke::new(1.0, p.accent);
     v.text_cursor.stroke = Stroke::new(1.5, p.accent);
-    v.striped = false;
+    v.grid.striped = false;
+    v.table.striped = false;
     v.indent_has_left_vline = false;
     v.override_text_color = Some(p.text);
 
