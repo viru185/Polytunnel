@@ -3826,6 +3826,7 @@ dependencies = [
  "lexopt",
  "libc",
  "native-tls",
+ "polytunnel-anyconnect",
  "polytunnel-core",
  "polytunnel-forti",
  "polytunnel-gp",
@@ -3844,6 +3845,18 @@ dependencies = [
  "windows-sys 0.61.2",
  "winit",
  "winresource",
+ "zeroize",
+]
+
+[[package]]
+name = "polytunnel-anyconnect"
+version = "0.1.1"
+dependencies = [
+ "aes-gcm",
+ "getrandom 0.4.3",
+ "hmac",
+ "polytunnel-core",
+ "sha2",
  "zeroize",
 ]
 
@@ -3868,6 +3881,7 @@ dependencies = [
  "lexopt",
  "libc",
  "native-tls",
+ "polytunnel-anyconnect",
  "polytunnel-core",
  "polytunnel-esp",
  "polytunnel-forti",

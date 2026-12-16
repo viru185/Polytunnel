@@ -22,6 +22,7 @@ interprocess.workspace = true
 getrandom.workspace = true
 lexopt.workspace = true
 native-tls.workspace = true
+polytunnel-anyconnect.workspace = true
 polytunnel-core.workspace = true
 polytunnel-esp.workspace = true
 polytunnel-forti.workspace = true

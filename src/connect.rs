@@ -228,6 +228,11 @@ fn connect_request(args: &AuthArgs) -> Result<Connect, String> {
             } = auth::forti_login(&p, auth::profile_name(args), &prepared)?;
             forti_connect(profile, base, cookie, pin, prepared.options)
         }
+        Profile::AnyConnect(p) => {
+            let prepared = auth::cli_prepare(args, &p.server, &p.options)?;
+            let (login, client) = auth::anyconnect_login(&p, auth::profile_name(args), &prepared)?;
+            crate::anyconnect::connect_request(profile, login, &client, &prepared)
+        }
         Profile::FortinetIpsec(p) => {
             let io = |e: std::io::Error| e.to_string();
             let server = ipsec::server_host(&p)?;
