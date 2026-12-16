@@ -52,6 +52,13 @@ pub fn caps(kind: Kind) -> Caps {
             server_ip: true,
             hostname: true,
         },
+        // Only the system proxy changes: nothing to tune.
+        Kind::Zscaler => Caps {
+            udp: false,
+            tls: false,
+            server_ip: false,
+            hostname: false,
+        },
     }
 }
 

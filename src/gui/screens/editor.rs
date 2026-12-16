@@ -320,7 +320,11 @@ fn shown(editor: &Editor, id: FieldId) -> bool {
 fn standalone(id: FieldId) -> bool {
     matches!(
         id,
-        FieldId::GatewayList | FieldId::TrustedCertificates | FieldId::CaCert | FieldId::AddPin
+        FieldId::GatewayList
+            | FieldId::TrustedCertificates
+            | FieldId::CaCert
+            | FieldId::AddPin
+            | FieldId::Note
     )
 }
 
@@ -372,6 +376,18 @@ fn section_fields(ui: &mut Ui, editor: &mut Editor, fields: &[&Field], fx: &mut 
             }
             FieldId::CaCert => {
                 connection::ca_rows(ui, editor);
+                i += 1;
+            }
+            FieldId::Note => {
+                ui.add_space(8.0);
+                widgets::banner(
+                    ui,
+                    Banner::Info,
+                    Icon::Info,
+                    field.label,
+                    field.help.unwrap_or_default(),
+                    |_| {},
+                );
                 i += 1;
             }
             _ => {
@@ -509,7 +525,8 @@ fn field_ui(
         | FieldId::GatewayList
         | FieldId::TrustedCertificates
         | FieldId::CaCert
-        | FieldId::AddPin => {
+        | FieldId::AddPin
+        | FieldId::Note => {
             let _ = (p, last);
         }
     }

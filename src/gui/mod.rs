@@ -26,8 +26,8 @@ use polytunnel_core::ipc::{KillSwitchSettings, Status};
 use polytunnel_core::pin::CertFingerprint;
 use polytunnel_core::profile::{
     AnyConnectProfile, EapMethodName, FortinetIpsecProfile, FortinetSslProfile, GatewayPolicy,
-    GlobalProtectProfile, IpsecTransport, ProbeMethod, Profile, Profiles, normalize_server,
-    valid_host,
+    GlobalProtectProfile, IpsecTransport, ProbeMethod, Profile, Profiles, ZscalerProfile,
+    normalize_server, valid_host,
 };
 use polytunnel_gp::rank::Ranking;
 use polytunnel_http::CertInfo;
@@ -163,6 +163,7 @@ enum Kind {
     FortinetSsl,
     FortinetIpsec,
     AnyConnect,
+    Zscaler,
 }
 
 /// The profile form.
@@ -198,6 +199,9 @@ struct Editor {
     forti_base: FortinetSslProfile,
     ipsec_base: FortinetIpsecProfile,
     ac_base: AnyConnectProfile,
+    /// Zscaler: the profile being edited (`server` holds its PAC address and `realm` its
+    /// sign-in page).
+    zs_base: ZscalerProfile,
     /// The connection settings (saved password, codes, certificates, network).
     opts: OptionsForm,
     error: Option<String>,
@@ -230,6 +234,7 @@ impl Editor {
             forti_base: FortinetSslProfile::default(),
             ipsec_base: FortinetIpsecProfile::default(),
             ac_base: AnyConnectProfile::default(),
+            zs_base: ZscalerProfile::default(),
             opts: OptionsForm::default(),
             error: None,
         }
@@ -303,6 +308,14 @@ impl Editor {
                 ac_base: p.clone(),
                 ..Editor::new(Kind::AnyConnect)
             },
+            Profile::Zscaler(p) => Editor {
+                original: Some(name.to_string()),
+                name: name.to_string(),
+                server: p.pac_url.clone(),
+                realm: text(&p.sign_in_url),
+                zs_base: p.clone(),
+                ..Editor::new(Kind::Zscaler)
+            },
         }
     }
 
@@ -330,7 +343,7 @@ impl Editor {
                     "Enter the gateway's host name or IPv4 address (no https:// or port).".into(),
                 );
             }
-        } else {
+        } else if self.kind != Kind::Zscaler {
             normalize_server(&self.server).map_err(|e| e.to_string())?;
         }
         let mut backups = Vec::new();
@@ -393,6 +406,15 @@ impl Editor {
                     ),
                 },
                 trusted_certs: self.forti_base.trusted_certs.clone(),
+            }),
+            Kind::Zscaler => Profile::Zscaler(ZscalerProfile {
+                options,
+                pac_url: crate::zscaler::check_pac_url(&self.server)?,
+                sign_in_url: match opt(&self.realm) {
+                    Some(url) => Some(crate::zscaler::check_url(&url, "sign-in page")?),
+                    None => None,
+                },
+                ..self.zs_base.clone()
             }),
             Kind::FortinetIpsec => {
                 let group: u16 = self
@@ -824,7 +846,8 @@ impl App {
             .spawn(move || {
                 let mut round = 0u32;
                 loop {
-                    let status = connect::status();
+                    // A connected Zscaler profile is this user's proxy, not the service's.
+                    let status = crate::zscaler::with_proxy(connect::status());
                     let reachable = status.is_ok();
                     if poll_tx.send(Poll::Status(status)).is_err() {
                         return;
@@ -1076,7 +1099,7 @@ impl App {
             worker.cancel();
         }
         self.running.disconnect = true;
-        self.spawn_job(ctx, || Job::Disconnected(connect::disconnect()));
+        self.spawn_job(ctx, || Job::Disconnected(crate::zscaler::disconnect()));
     }
 
     fn set_killswitch(&mut self, ctx: &egui::Context, settings: KillSwitchSettings) {
@@ -1502,6 +1525,7 @@ impl App {
                 Profile::FortinetSsl(p) => p.server.clone(),
                 Profile::FortinetIpsec(p) => p.server.clone(),
                 Profile::AnyConnect(p) => p.server.clone(),
+                Profile::Zscaler(p) => p.pac_url.clone(),
             };
             (p.kind().to_string(), server.trim().to_ascii_lowercase())
         };
@@ -2062,7 +2086,7 @@ impl App {
     fn quit_all(&mut self, ctx: &egui::Context) {
         if self.fake || instance::send(Role::Agent, Message::Quit).is_err() {
             if active_profile(&self.status).is_some() && !self.fake {
-                let _ = connect::disconnect();
+                let _ = crate::zscaler::disconnect();
             }
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
@@ -2634,6 +2658,34 @@ mod tests {
             (p.ike_version, p.eap, p.transport, p.tcp_port),
             (None, None, None, None)
         );
+    }
+
+    #[test]
+    fn editor_round_trips_zscaler_profiles() {
+        let zs = Profile::Zscaler(ZscalerProfile {
+            pac_url: "https://pac.example.net/org/proxy.pac".into(),
+            // Not in the form, and kept.
+            cloud: Some("cloud.example.net".into()),
+            sign_in_url: Some("https://login.example.com/start".into()),
+            ..Default::default()
+        });
+        let editor = Editor::from_profile("web", &zs);
+        assert_eq!(editor.kind, Kind::Zscaler);
+        assert_eq!(editor.to_profile(), Ok(("web".to_string(), zs)));
+
+        let mut e = Editor::new(Kind::Zscaler);
+        e.name = "web".into();
+        e.server = "pac.example.net/proxy.pac".into();
+        let Ok((_, Profile::Zscaler(p))) = e.to_profile() else {
+            panic!("not Zscaler");
+        };
+        assert_eq!(p.pac_url, "https://pac.example.net/proxy.pac");
+        assert_eq!(p.sign_in_url, None);
+        e.server = "http://pac.example.net/proxy.pac".into();
+        assert!(e.to_profile().unwrap_err().contains("https://"));
+        e.server = "https://pac.example.net/proxy.pac".into();
+        e.realm = "ftp://login.example.com".into();
+        assert!(e.to_profile().unwrap_err().contains("sign-in page"));
     }
 
     #[test]

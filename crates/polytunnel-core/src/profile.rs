@@ -80,6 +80,9 @@ pub enum Profile {
     /// Cisco AnyConnect, and the OpenConnect server (ocserv).
     #[serde(rename = "anyconnect")]
     AnyConnect(AnyConnectProfile),
+    /// Zscaler Internet Access through the company's PAC file: no tunnel, the user's system
+    /// proxy points at it while connected.
+    Zscaler(ZscalerProfile),
 }
 
 impl Profile {
@@ -90,6 +93,7 @@ impl Profile {
             Profile::FortinetSsl(p) => &p.options,
             Profile::FortinetIpsec(p) => &p.options,
             Profile::AnyConnect(p) => &p.options,
+            Profile::Zscaler(p) => &p.options,
         }
     }
 
@@ -99,6 +103,7 @@ impl Profile {
             Profile::FortinetSsl(p) => &mut p.options,
             Profile::FortinetIpsec(p) => &mut p.options,
             Profile::AnyConnect(p) => &mut p.options,
+            Profile::Zscaler(p) => &mut p.options,
         }
     }
 
@@ -110,6 +115,8 @@ impl Profile {
             Profile::FortinetSsl(p) => &mut p.username,
             Profile::FortinetIpsec(p) => &mut p.username,
             Profile::AnyConnect(p) => &mut p.username,
+            // Zscaler signs in on the company's own page, never through Polytunnel.
+            Profile::Zscaler(_) => return,
         };
         *slot = Some(username);
     }
@@ -120,6 +127,7 @@ impl Profile {
             Profile::FortinetSsl(p) => p.username.as_deref(),
             Profile::FortinetIpsec(p) => p.username.as_deref(),
             Profile::AnyConnect(p) => p.username.as_deref(),
+            Profile::Zscaler(_) => None,
         }
     }
 
@@ -129,6 +137,7 @@ impl Profile {
             Profile::FortinetSsl(_) => "Fortinet SSL VPN",
             Profile::FortinetIpsec(_) => "Fortinet IPsec",
             Profile::AnyConnect(_) => "Cisco AnyConnect",
+            Profile::Zscaler(_) => "Zscaler Internet Access",
         }
     }
 }
@@ -473,6 +482,25 @@ pub fn parse_ipv4_network(text: &str) -> Option<(std::net::Ipv4Addr, u8)> {
     Some((addr, len))
 }
 
+/// Zscaler Internet Access in proxy mode: while connected, the user's own system proxy uses
+/// the company's PAC file (see `docs/protocols/zscaler.md`). There is no tunnel, and private
+/// company apps (ZPA) are not covered.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct ZscalerProfile {
+    /// The PAC file's `https://` address, from the company's IT team.
+    pub pac_url: String,
+    /// The Zscaler cloud's name (`zscaler.net`, ...), only shown next to the check link.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud: Option<String>,
+    /// The company's sign-in page, opened in the browser on connecting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_in_url: Option<String>,
+    /// Shared connection settings (see [`crate::options`]); a proxy uses almost none.
+    #[serde(default, skip_serializing_if = "ConnectionOptions::is_empty")]
+    pub options: ConnectionOptions,
+}
+
 /// The whole `profiles.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -784,6 +812,47 @@ options = { save-password = true }
         assert_eq!(profiles.get("lab").unwrap().kind(), "Cisco AnyConnect");
         let again = Profiles::parse(&profiles.to_toml()).unwrap();
         assert_eq!(again, profiles);
+    }
+
+    #[test]
+    fn zscaler_profiles() {
+        let text = r#"
+[profile.web]
+type = "zscaler"
+pac-url = "https://pac.example.net/org/proxy.pac"
+cloud = "cloud.example.net"
+sign-in-url = "https://login.example.com/start"
+
+[profile.bare]
+type = "zscaler"
+pac-url = "https://pac.example.net/proxy.pac"
+"#;
+        let profiles = Profiles::parse(text).unwrap();
+        let Some(Profile::Zscaler(web)) = profiles.get("web") else {
+            panic!("expected a Zscaler profile");
+        };
+        assert_eq!(web.pac_url, "https://pac.example.net/org/proxy.pac");
+        assert_eq!(web.cloud.as_deref(), Some("cloud.example.net"));
+        assert_eq!(
+            web.sign_in_url.as_deref(),
+            Some("https://login.example.com/start")
+        );
+        assert!(web.options.is_empty());
+        let mut web = profiles.get("web").unwrap().clone();
+        assert_eq!(web.kind(), "Zscaler Internet Access");
+        assert_eq!(web.username(), None);
+        web.set_username("ignored".into());
+        assert_eq!(web.username(), None);
+        // Written back the same way; nothing optional is written when unset.
+        let toml = profiles.to_toml();
+        assert_eq!(Profiles::parse(&toml).unwrap(), profiles);
+        assert_eq!(toml.matches("cloud =").count(), 1, "{toml}");
+        assert_eq!(toml.matches("sign-in-url =").count(), 1, "{toml}");
+        // The PAC address is required; unknown fields are refused.
+        assert!(Profiles::parse("[profile.x]\ntype = \"zscaler\"\n").is_err());
+        let typo =
+            "[profile.x]\ntype = \"zscaler\"\npac-url = \"https://pac.example.net\"\npac = 1\n";
+        assert!(Profiles::parse(typo).is_err());
     }
 
     #[test]

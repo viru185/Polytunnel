@@ -22,6 +22,9 @@ picture. Polytunnel aims to be one small app that handles:
 - **Cisco AnyConnect** (Cisco Secure Client servers, and ocserv): password, group and
   two-factor sign-in, the TLS tunnel and DTLS over UDP
   ([protocol notes](docs/protocols/anyconnect.md)).
+- **Zscaler Internet Access, proxy only**: web traffic through your company's Zscaler
+  without the Zscaler app, by pointing your own system proxy at the company's PAC file while
+  connected ([notes](docs/protocols/zscaler.md)).
 - **Fortinet dial-up IPsec**: IKEv1 (aggressive mode, pre-shared key + XAuth, mode-config,
   NAT traversal, dead-peer detection), then IKEv2 with EAP and IPsec over TCP.
 - **Pure Rust tunnels**: no openconnect, no extra runtimes. A tiny tray process, a window that
@@ -197,6 +200,32 @@ Saved passwords and authenticator secrets live only in the OS keychain (Windows 
 Manager, macOS Keychain, Secret Service), never in the file; see
 [ADR 0006](docs/adr/0006-saved-secrets-and-connection-settings.md).
 
+### Zscaler Internet Access (proxy only)
+
+A `zscaler` profile sends your web traffic through your company's Zscaler Internet Access
+without Zscaler's app. There is no tunnel: while connected, your own system proxy uses the
+company's PAC file, and disconnecting puts your previous proxy settings back exactly.
+
+```toml
+[profile.web]
+type = "zscaler"
+pac-url = "https://pac.example.net/org/proxy.pac"   # the PAC address IT gives you
+sign-in-url = "https://login.example.com/start"      # optional: opens in your browser
+cloud = "cloud.example.net"                          # optional: shown next to "Check"
+```
+
+- `polytunnel connect web` checks the PAC file, sets the proxy (Windows: your WinINet
+  settings; macOS: `networksetup`; Linux: GNOME's `gsettings`) and opens the sign-in page.
+  `polytunnel disconnect` puts your settings back. The app does this as you; the service never
+  touches your proxy.
+- The settings it replaced are saved first, so after a crash or a restart the tray puts them
+  back when it starts.
+- **Check** on Home opens Zscaler's own check page in your browser, only when you click it.
+- It covers web browsing only. Private company apps (ZPA) need Zscaler's own app, and IT must
+  install Zscaler's root certificate on the computer. The kill switch doesn't apply.
+
+Why only this: [ADR 0007](docs/adr/0007-zscaler-proxy-only.md).
+
 ### Kill switch
 
 `polytunnel killswitch connected` blocks traffic outside the tunnel while a tunnel is up;
@@ -254,8 +283,9 @@ cookies or logs from a VPN you use into issues or test data.
 
 ## Disclaimer
 
-Polytunnel is an independent project, not affiliated with or endorsed by Palo Alto Networks or
-Fortinet. Check that your organization allows third-party VPN clients before using it.
+Polytunnel is an independent project, not affiliated with or endorsed by Palo Alto Networks,
+Fortinet, Cisco or Zscaler. Check that your organization allows third-party VPN clients before
+using it.
 
 ## License
 

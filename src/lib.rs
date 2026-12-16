@@ -26,10 +26,12 @@ pub mod probe;
 pub mod profiles_file;
 pub mod prompter;
 pub mod sysinfo;
+pub mod sysproxy;
 pub mod trace;
 pub mod uri;
 #[cfg(windows)]
 pub mod win;
+pub mod zscaler;
 
 use std::ffi::OsString;
 
