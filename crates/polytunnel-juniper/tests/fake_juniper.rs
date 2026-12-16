@@ -89,6 +89,9 @@ fn fake_juniper() -> (u16, CertFingerprint, Arc<Mutex<Vec<Seen>>>) {
     let cert = rcgen::generate_simple_self_signed(vec!["vpn.example.com".into()]).unwrap();
     let der = cert.cert.der().to_vec();
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()));
+    // rustls 0.23.48 deprecated its ring provider for lacking post-quantum key exchange;
+    // Polytunnel stays on ring rather than adding aws-lc-rs and its C build.
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = Arc::new(
         rustls::ServerConfig::builder_with_provider(provider)
