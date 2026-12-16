@@ -3825,7 +3825,7 @@ dependencies = [
 
 [[package]]
 name = "polytunnel"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "base64",
  "dirs",
@@ -3866,7 +3866,7 @@ dependencies = [
 
 [[package]]
 name = "polytunnel-anyconnect"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "aes-gcm",
  "getrandom 0.4.3",
@@ -3878,7 +3878,7 @@ dependencies = [
 
 [[package]]
 name = "polytunnel-array"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "getrandom 0.4.3",
  "polytunnel-core",
@@ -3890,7 +3890,7 @@ dependencies = [
 
 [[package]]
 name = "polytunnel-core"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "form_urlencoded",
  "serde",
@@ -3901,7 +3901,7 @@ dependencies = [
 
 [[package]]
 name = "polytunnel-daemon"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "base64",
  "getrandom 0.4.3",
@@ -3936,7 +3936,7 @@ dependencies = [
 
 [[package]]
 name = "polytunnel-esp"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -3952,7 +3952,7 @@ dependencies = [
 
 [[package]]
 name = "polytunnel-f5"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "base64",
  "form_urlencoded",
@@ -3965,14 +3965,14 @@ dependencies = [
 
 [[package]]
 name = "polytunnel-forti"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "polytunnel-core",
 ]
 
 [[package]]
 name = "polytunnel-gp"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "base64",
  "form_urlencoded",
@@ -3983,7 +3983,7 @@ dependencies = [
 
 [[package]]
 name = "polytunnel-http"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "base64",
  "form_urlencoded",
@@ -3999,7 +3999,7 @@ dependencies = [
 
 [[package]]
 name = "polytunnel-ike"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -4027,7 +4027,7 @@ dependencies = [
 
 [[package]]
 name = "polytunnel-juniper"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "getrandom 0.4.3",
  "polytunnel-core",
@@ -4039,7 +4039,7 @@ dependencies = [
 
 [[package]]
 name = "polytunnel-net"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "libc",
  "serde",
@@ -4050,7 +4050,7 @@ dependencies = [
 
 [[package]]
 name = "polytunnel-pulse"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "getrandom 0.4.3",
  "polytunnel-core",
@@ -4059,7 +4059,7 @@ dependencies = [
 
 [[package]]
 name = "polytunnel-sso"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "serde_json",
  "tao",
@@ -6639,7 +6639,7 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
 name = "xtask"
-version = "0.1.1"
+version = "0.2.0"
 
 [[package]]
 name = "yasna"

@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.2.0](https://github.com/viru185/Polytunnel/compare/v0.1.1...v0.2.0) (2026-12-16)
+
+
+### Features
+
+* add Array Networks profiles (experimental) ([#39](https://github.com/viru185/Polytunnel/issues/39)) ([f390191](https://github.com/viru185/Polytunnel/commit/f3901918a71c1571f519b00bf7e52b91aceee703))
+* add Cisco AnyConnect and ocserv profiles ([#30](https://github.com/viru185/Polytunnel/issues/30)) ([bdade76](https://github.com/viru185/Polytunnel/commit/bdade761019215290705d238c61724fe1e54bc7e))
+* add F5 BIG-IP profiles ([#33](https://github.com/viru185/Polytunnel/issues/33)) ([0f3c8d9](https://github.com/viru185/Polytunnel/commit/0f3c8d98bddb1173e555d7f4923234ca2c3330ad))
+* add Juniper Network Connect profiles ([#36](https://github.com/viru185/Polytunnel/issues/36)) ([72052b0](https://github.com/viru185/Polytunnel/commit/72052b01f30c50861599193faa6e0a31d3e777f2))
+* add Pulse Connect Secure profiles ([#35](https://github.com/viru185/Polytunnel/issues/35)) ([09ba30c](https://github.com/viru185/Polytunnel/commit/09ba30cfdad7e100d8c1293e51ca67042b33d6f9))
+* add Zscaler Internet Access through its PAC proxy ([#31](https://github.com/viru185/Polytunnel/issues/31)) ([13573bd](https://github.com/viru185/Polytunnel/commit/13573bdf1408f423cd29913dcee199100f1a2b42))
+* connection settings, saved passwords and authenticator codes ([#27](https://github.com/viru185/Polytunnel/issues/27)) ([8245aad](https://github.com/viru185/Polytunnel/commit/8245aad28415e29c82725f3ada034afdb31df5f0))
+
+
+### Bug Fixes
+
+* remember "always trust" certificates for AnyConnect profiles ([#32](https://github.com/viru185/Polytunnel/issues/32)) ([50e62ba](https://github.com/viru185/Polytunnel/commit/50e62bac30c12d330effa6012d0b3a428f2ee47e))
+
 ## [0.1.1](https://github.com/viru185/Polytunnel/compare/v0.1.0...v0.1.1) (2026-12-04)
 
 

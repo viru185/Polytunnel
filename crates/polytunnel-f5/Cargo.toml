@@ -1,6 +1,6 @@
 [package]
 name = "polytunnel-f5"
-version = "0.1.1"
+version = "0.2.0"
 description = "F5 BIG-IP SSL VPN for Polytunnel: web sign-in, network access resources and PPP framing."
 edition.workspace = true
 rust-version.workspace = true

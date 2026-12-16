@@ -1,6 +1,6 @@
 [package]
 name = "polytunnel-anyconnect"
-version = "0.1.1"
+version = "0.2.0"
 description = "Cisco AnyConnect and OpenConnect (ocserv) for Polytunnel: XML sign-in, CSTP and DTLS."
 edition.workspace = true
 rust-version.workspace = true
