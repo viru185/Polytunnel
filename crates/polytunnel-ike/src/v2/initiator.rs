@@ -176,6 +176,8 @@ pub(crate) fn integ_id(i: Integrity) -> Option<u16> {
         Integrity::HmacSha256_128 => Some(transform::AUTH_HMAC_SHA2_256_128),
         Integrity::HmacSha384_192 => Some(transform::AUTH_HMAC_SHA2_384_192),
         Integrity::HmacSha512_256 => Some(transform::AUTH_HMAC_SHA2_512_256),
+        // AUTH_HMAC_MD5_96 (RFC 7296); never offered.
+        Integrity::HmacMd5_96 => Some(1),
     }
 }
 

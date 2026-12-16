@@ -175,6 +175,11 @@ impl Manager {
                 self.runtime
                     .spawn(crate::anyconnect::run(*ac, run_status, stop_rx))
             }
+            Connect::Pulse(p) => {
+                info!("connect request for profile '{profile}' (Pulse Connect Secure)");
+                self.runtime
+                    .spawn(crate::pulse::run(*p, run_status, stop_rx))
+            }
             Connect::FortinetIpsec(c) => {
                 info!("connect request for profile '{profile}' (Fortinet IPsec)");
                 let (tx, rx) = mpsc::channel(4);

@@ -26,6 +26,7 @@ pub mod paths;
 pub mod probe;
 pub mod profiles_file;
 pub mod prompter;
+pub mod pulse;
 pub mod sysinfo;
 pub mod sysproxy;
 pub mod trace;

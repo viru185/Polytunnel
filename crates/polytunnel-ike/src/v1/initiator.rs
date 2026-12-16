@@ -233,6 +233,8 @@ fn esp_auth_id(i: Integrity) -> Option<u16> {
         Integrity::HmacSha256_128 => Some(5),
         Integrity::HmacSha384_192 => Some(6),
         Integrity::HmacSha512_256 => Some(7),
+        // HMAC-MD5 (RFC 2407); never offered.
+        Integrity::HmacMd5_96 => Some(1),
     }
 }
 

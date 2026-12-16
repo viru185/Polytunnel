@@ -57,6 +57,10 @@ pub fn trust_certificate(
             p.trusted_certs.insert(gateway.to_string(), fingerprint);
             Ok(())
         }
+        Some(Profile::Pulse(p)) => {
+            p.trusted_certs.insert(gateway.to_string(), fingerprint);
+            Ok(())
+        }
         Some(_) => Err(format!("'{name}' does not keep trusted certificates")),
         None => Err(format!("there is no profile '{name}'")),
     }
@@ -191,6 +195,21 @@ mod tests {
         assert!(matches!(
             profiles.get("branch"),
             Some(Profile::F5(p)) if p.trusted_cert("vpn.example.com:443") == Some(pin)
+        ));
+    }
+
+    #[test]
+    fn pulse_profiles_take_always_trust_too() {
+        let mut profiles = Profiles::default();
+        profiles.profiles.insert(
+            "office".into(),
+            Profile::Pulse(polytunnel_core::profile::PulseProfile::default()),
+        );
+        let pin: CertFingerprint = "ef".repeat(32).parse().unwrap();
+        trust_certificate(&mut profiles, "office", "vpn.example.com:8443", pin).unwrap();
+        assert!(matches!(
+            profiles.get("office"),
+            Some(Profile::Pulse(p)) if p.trusted_cert("vpn.example.com:8443") == Some(pin)
         ));
     }
 }

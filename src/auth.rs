@@ -8,7 +8,7 @@ use polytunnel_core::ipc::TunnelOptions;
 use polytunnel_core::pin::CertFingerprint;
 use polytunnel_core::profile::{
     AnyConnectProfile, F5Profile, FortinetSslProfile, GlobalProtectProfile, Profile, Profiles,
-    gateway_key, normalize_server,
+    PulseProfile, gateway_key, normalize_server,
 };
 use polytunnel_forti::FortiError;
 use polytunnel_forti::login::TokenChallenge;
@@ -48,6 +48,10 @@ pub fn run(args: &AuthArgs) -> i32 {
         Profile::F5(p) => {
             let prepared = cli_prepare(args, &p.server, &p.options)?;
             login_f5(&p, profile_name(args), &prepared)
+        }
+        Profile::Pulse(p) => {
+            let prepared = cli_prepare(args, &p.server, &p.options)?;
+            login_pulse(&p, profile_name(args), &prepared)
         }
         Profile::FortinetIpsec(_) => Err(
             "IPsec has no web login to hand to another client; connect with              'polytunnel connect <profile>' instead"
@@ -192,6 +196,20 @@ pub(crate) fn resolve(args: &AuthArgs) -> Result<Profile, String> {
             override_with(&mut p.username, &args.user);
             // --realm names the F5 domain.
             override_with(&mut p.domain, &args.realm);
+        }
+        Profile::Pulse(p) => {
+            if args.gateway.is_some()
+                || args.prefer.is_some()
+                || args.paste
+                || !args.browser
+                || args.embedded
+            {
+                return Err(
+                    "--gateway, --prefer, --paste and --no-browser are for GlobalProtect".into(),
+                );
+            }
+            override_with(&mut p.username, &args.user);
+            override_with(&mut p.realm, &args.realm);
         }
     }
     Ok(profile)
@@ -939,6 +957,84 @@ fn login_f5(
     })
 }
 
+/// Signs in to a Pulse Connect Secure profile on the terminal; asks before trusting an
+/// unknown certificate, and saves it when told to.
+pub(crate) fn pulse_login(
+    profile: &PulseProfile,
+    saved_as: Option<&str>,
+    prepared: &Prepared,
+) -> Result<(crate::pulse::PulseLogin, polytunnel_pulse::Client), String> {
+    let client = crate::pulse::client_for(profile, &prepared.options);
+    let saves = profile.username.is_some() && profile.options.save_password;
+    let password = (saves && saved_as.is_some())
+        .then(|| saved_as.and_then(|n| keychain::load(&*keychain::native(), n, Item::Password)))
+        .flatten();
+    let mut prompter = crate::pulse::TerminalPrompter {
+        username: profile.username.clone(),
+        password,
+        token: saved_token(saved_as, &profile.options),
+    };
+    let strict = connections::load_defaults().strict_certificates;
+    let mut refused = None;
+    let mut net = crate::pulse::Network {
+        client: &client,
+        preset: crate::pulse::preset(profile),
+        options: &prepared.options,
+    };
+    let outcome = crate::pulse::login_any(
+        profile,
+        &mut net,
+        &mut |line| eprintln!("{line}"),
+        &mut |gateway, info, previous| {
+            if strict {
+                refused = Some(format!(
+                    "the certificate of {gateway} is not trusted, and only known certificates \
+                     are trusted (strict-certificates in ui.toml)"
+                ));
+                return Trust::Cancel;
+            }
+            ask_trust(gateway, info, previous, saved_as, &mut refused)
+        },
+        &mut prompter,
+    );
+    if let Some(name) = saved_as {
+        for (gateway, pin) in &outcome.always {
+            match profiles_file::save_trusted_certificate(name, gateway, *pin) {
+                Ok(()) => eprintln!("Saved: '{name}' always trusts this certificate on {gateway}."),
+                Err(e) => eprintln!("polytunnel: could not save the certificate: {e}"),
+            }
+        }
+    }
+    let login = outcome.result.map_err(|e| match refused {
+        Some(message) if e == CANCELLED => message,
+        _ => e,
+    })?;
+    Ok((login, client))
+}
+
+fn login_pulse(
+    profile: &PulseProfile,
+    saved_as: Option<&str>,
+    prepared: &Prepared,
+) -> Result<LoginOutput, String> {
+    let (login, _) = pulse_login(profile, saved_as, prepared)?;
+    let host = if login.path == "/" {
+        login.server
+    } else {
+        format!("{}{}", login.server, login.path)
+    };
+    Ok(LoginOutput {
+        protocol: "pulse",
+        host,
+        os: None,
+        // openconnect takes Pulse cookies in the Juniper form.
+        cookie: Secret::new(format!("DSID={}", login.cookie.expose())),
+        username: profile.username.clone(),
+        gateway: None,
+        region: None,
+    })
+}
+
 /// `polytunnel profiles`: where the file is and what is in it.
 pub fn list_profiles() -> i32 {
     let Some(path) = paths::profiles_file() else {
@@ -958,6 +1054,7 @@ pub fn list_profiles() -> i32 {
                         Profile::AnyConnect(p) => &p.server,
                         Profile::Zscaler(p) => &p.pac_url,
                         Profile::F5(p) => &p.server,
+                        Profile::Pulse(p) => &p.server,
                     };
                     println!("  {name:<20} {:<18} {target}", profile.kind());
                 }

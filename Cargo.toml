@@ -61,6 +61,7 @@ polytunnel-f5.workspace = true
 polytunnel-forti.workspace = true
 polytunnel-gp.workspace = true
 polytunnel-http.workspace = true
+polytunnel-pulse.workspace = true
 rpassword.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -107,6 +108,7 @@ eframe = { workspace = true, features = ["x11", "wayland"] }
 tray-icon = { workspace = true, features = ["ksni"] }
 
 [dev-dependencies]
+polytunnel-pulse = { workspace = true, features = ["fake-server"] }
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 
 [build-dependencies]
@@ -132,6 +134,7 @@ members = [
     "crates/polytunnel-http",
     "crates/polytunnel-ike",
     "crates/polytunnel-net",
+    "crates/polytunnel-pulse",
     "crates/polytunnel-sso",
     "xtask",
 ]
@@ -145,6 +148,7 @@ default-members = [
     "crates/polytunnel-http",
     "crates/polytunnel-ike",
     "crates/polytunnel-net",
+    "crates/polytunnel-pulse",
     "crates/polytunnel-sso",
 ]
 
@@ -165,6 +169,7 @@ polytunnel-gp = { path = "crates/polytunnel-gp" }
 polytunnel-http = { path = "crates/polytunnel-http" }
 polytunnel-ike = { path = "crates/polytunnel-ike" }
 polytunnel-net = { path = "crates/polytunnel-net" }
+polytunnel-pulse = { path = "crates/polytunnel-pulse" }
 
 # Shared third-party crates.
 aes = "0.9.4"
