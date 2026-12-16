@@ -7,8 +7,8 @@ use polytunnel_core::Secret;
 use polytunnel_core::ipc::TunnelOptions;
 use polytunnel_core::pin::CertFingerprint;
 use polytunnel_core::profile::{
-    AnyConnectProfile, F5Profile, FortinetSslProfile, GlobalProtectProfile, Profile, Profiles,
-    PulseProfile, gateway_key, normalize_server,
+    AnyConnectProfile, ArrayProfile, F5Profile, FortinetSslProfile, GlobalProtectProfile,
+    JuniperProfile, Profile, Profiles, PulseProfile, gateway_key, normalize_server,
 };
 use polytunnel_forti::FortiError;
 use polytunnel_forti::login::TokenChallenge;
@@ -52,6 +52,14 @@ pub fn run(args: &AuthArgs) -> i32 {
         Profile::Pulse(p) => {
             let prepared = cli_prepare(args, &p.server, &p.options)?;
             login_pulse(&p, profile_name(args), &prepared)
+        }
+        Profile::Juniper(p) => {
+            let prepared = cli_prepare(args, &p.server, &p.options)?;
+            login_juniper(&p, profile_name(args), &prepared)
+        }
+        Profile::Array(p) => {
+            let prepared = cli_prepare(args, &p.server, &p.options)?;
+            login_array(&p, profile_name(args), &prepared)
         }
         Profile::FortinetIpsec(_) => Err(
             "IPsec has no web login to hand to another client; connect with              'polytunnel connect <profile>' instead"
@@ -210,6 +218,35 @@ pub(crate) fn resolve(args: &AuthArgs) -> Result<Profile, String> {
             }
             override_with(&mut p.username, &args.user);
             override_with(&mut p.realm, &args.realm);
+        }
+        Profile::Juniper(p) => {
+            if args.gateway.is_some()
+                || args.prefer.is_some()
+                || args.paste
+                || !args.browser
+                || args.embedded
+            {
+                return Err(
+                    "--gateway, --prefer, --paste and --no-browser are for GlobalProtect".into(),
+                );
+            }
+            override_with(&mut p.username, &args.user);
+            override_with(&mut p.realm, &args.realm);
+        }
+        Profile::Array(p) => {
+            if args.gateway.is_some()
+                || args.prefer.is_some()
+                || args.paste
+                || !args.browser
+                || args.embedded
+            {
+                return Err(
+                    "--gateway, --prefer, --paste and --no-browser are for GlobalProtect".into(),
+                );
+            }
+            override_with(&mut p.username, &args.user);
+            // --realm names the Array sign-in method.
+            override_with(&mut p.method, &args.realm);
         }
     }
     Ok(profile)
@@ -1035,6 +1072,154 @@ fn login_pulse(
     })
 }
 
+/// Signs in to a Juniper profile on the terminal; asks before trusting an unknown
+/// certificate, and saves it when told to.
+pub(crate) fn juniper_login(
+    profile: &JuniperProfile,
+    saved_as: Option<&str>,
+    prepared: &Prepared,
+) -> Result<(crate::juniper::JnLogin, crate::juniper::JnClient), String> {
+    let client = crate::juniper::client_for(profile, &prepared.options);
+    let saves = profile.username.is_some() && profile.options.save_password;
+    let password = (saves && saved_as.is_some())
+        .then(|| saved_as.and_then(|n| keychain::load(&*keychain::native(), n, Item::Password)))
+        .flatten();
+    let mut prompter = crate::juniper::TerminalPrompter {
+        username: profile.username.clone(),
+        password,
+        token: saved_token(saved_as, &profile.options),
+    };
+    let strict = connections::load_defaults().strict_certificates;
+    let mut refused = None;
+    let mut net = crate::juniper::Network {
+        client: &client,
+        choices: crate::juniper::choices(profile),
+        options: &prepared.options,
+    };
+    let outcome = crate::juniper::login_any(
+        profile,
+        &mut net,
+        &mut |line| eprintln!("{line}"),
+        &mut |gateway, info, previous| {
+            if strict {
+                refused = Some(format!(
+                    "the certificate of {gateway} is not trusted, and only known certificates \
+                     are trusted (strict-certificates in ui.toml)"
+                ));
+                return Trust::Cancel;
+            }
+            ask_trust(gateway, info, previous, saved_as, &mut refused)
+        },
+        &mut prompter,
+    );
+    if let Some(name) = saved_as {
+        for (gateway, pin) in &outcome.always {
+            match profiles_file::save_trusted_certificate(name, gateway, *pin) {
+                Ok(()) => eprintln!("Saved: '{name}' always trusts this certificate on {gateway}."),
+                Err(e) => eprintln!("polytunnel: could not save the certificate: {e}"),
+            }
+        }
+    }
+    let login = outcome.result.map_err(|e| match refused {
+        Some(message) if e == CANCELLED => message,
+        _ => e,
+    })?;
+    if let Some(banner) = &login.session.banner {
+        eprintln!("{banner}");
+    }
+    Ok((login, client))
+}
+
+fn login_juniper(
+    profile: &JuniperProfile,
+    saved_as: Option<&str>,
+    prepared: &Prepared,
+) -> Result<LoginOutput, String> {
+    let (login, _) = juniper_login(profile, saved_as, prepared)?;
+    Ok(LoginOutput {
+        protocol: "nc",
+        host: login.session.base,
+        os: None,
+        cookie: login.session.cookies,
+        username: profile.username.clone(),
+        gateway: None,
+        region: None,
+    })
+}
+
+/// Signs in to an Array profile on the terminal; asks before trusting an unknown
+/// certificate, and saves it when told to.
+pub(crate) fn array_login(
+    profile: &ArrayProfile,
+    saved_as: Option<&str>,
+    prepared: &Prepared,
+) -> Result<(crate::array::ArLogin, crate::array::ArClient), String> {
+    let client = crate::array::client_for(profile, &prepared.options);
+    let username = match &profile.username {
+        Some(u) => u.clone(),
+        None => prompter::ask("Username: ").map_err(|e| e.to_string())?,
+    };
+    let saves = profile.username.is_some() && profile.options.save_password;
+    let password = saved_or_ask(saved_as, saves)?;
+    let strict = connections::load_defaults().strict_certificates;
+    let mut refused = None;
+    let mut net = crate::array::Network {
+        client: &client,
+        method: crate::array::method(profile),
+        options: &prepared.options,
+    };
+    let outcome = crate::array::login_any(
+        profile,
+        &username,
+        &password,
+        &mut net,
+        &mut |line| eprintln!("{line}"),
+        &mut |gateway, info, previous| {
+            if strict {
+                refused = Some(format!(
+                    "the certificate of {gateway} is not trusted, and only known certificates \
+                     are trusted (strict-certificates in ui.toml)"
+                ));
+                return Trust::Cancel;
+            }
+            ask_trust(gateway, info, previous, saved_as, &mut refused)
+        },
+    );
+    if let Some(name) = saved_as {
+        for (gateway, pin) in &outcome.always {
+            match profiles_file::save_trusted_certificate(name, gateway, *pin) {
+                Ok(()) => eprintln!("Saved: '{name}' always trusts this certificate on {gateway}."),
+                Err(e) => eprintln!("polytunnel: could not save the certificate: {e}"),
+            }
+        }
+    }
+    let login = outcome.result.map_err(|e| {
+        let e = crate::array::describe(&e);
+        match refused {
+            Some(message) if e == CANCELLED => message,
+            _ => e,
+        }
+    })?;
+    Ok((login, client))
+}
+
+fn login_array(
+    profile: &ArrayProfile,
+    saved_as: Option<&str>,
+    prepared: &Prepared,
+) -> Result<LoginOutput, String> {
+    let (login, _) = array_login(profile, saved_as, prepared)?;
+    Ok(LoginOutput {
+        protocol: "array",
+        host: login.session.base,
+        os: None,
+        cookie: login.session.cookies,
+        username: profile.username.clone(),
+        gateway: None,
+        region: None,
+    })
+}
+
 /// `polytunnel profiles`: where the file is and what is in it.
 pub fn list_profiles() -> i32 {
     let Some(path) = paths::profiles_file() else {
@@ -1055,6 +1240,8 @@ pub fn list_profiles() -> i32 {
                         Profile::Zscaler(p) => &p.pac_url,
                         Profile::F5(p) => &p.server,
                         Profile::Pulse(p) => &p.server,
+                        Profile::Juniper(p) => &p.server,
+                        Profile::Array(p) => &p.server,
                     };
                     println!("  {name:<20} {:<18} {target}", profile.kind());
                 }

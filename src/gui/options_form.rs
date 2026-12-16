@@ -71,6 +71,18 @@ pub fn caps(kind: Kind) -> Caps {
             server_ip: true,
             hostname: true,
         },
+        Kind::Juniper => Caps {
+            udp: true,
+            tls: true,
+            server_ip: true,
+            hostname: true,
+        },
+        Kind::Array => Caps {
+            udp: false,
+            tls: true,
+            server_ip: true,
+            hostname: true,
+        },
     }
 }
 

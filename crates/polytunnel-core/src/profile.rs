@@ -89,6 +89,12 @@ pub enum Profile {
     /// Pulse Connect Secure (Ivanti Connect Secure).
     #[serde(rename = "pulse")]
     Pulse(PulseProfile),
+    /// Juniper Network Connect (Juniper SSL VPN).
+    #[serde(rename = "juniper")]
+    Juniper(JuniperProfile),
+    /// Array Networks AG SSL VPN (experimental).
+    #[serde(rename = "array")]
+    Array(ArrayProfile),
 }
 
 impl Profile {
@@ -102,6 +108,8 @@ impl Profile {
             Profile::Zscaler(p) => &p.options,
             Profile::F5(p) => &p.options,
             Profile::Pulse(p) => &p.options,
+            Profile::Juniper(p) => &p.options,
+            Profile::Array(p) => &p.options,
         }
     }
 
@@ -114,6 +122,8 @@ impl Profile {
             Profile::Zscaler(p) => &mut p.options,
             Profile::F5(p) => &mut p.options,
             Profile::Pulse(p) => &mut p.options,
+            Profile::Juniper(p) => &mut p.options,
+            Profile::Array(p) => &mut p.options,
         }
     }
 
@@ -129,6 +139,8 @@ impl Profile {
             Profile::Zscaler(_) => return,
             Profile::F5(p) => &mut p.username,
             Profile::Pulse(p) => &mut p.username,
+            Profile::Juniper(p) => &mut p.username,
+            Profile::Array(p) => &mut p.username,
         };
         *slot = Some(username);
     }
@@ -142,6 +154,8 @@ impl Profile {
             Profile::Zscaler(_) => None,
             Profile::F5(p) => p.username.as_deref(),
             Profile::Pulse(p) => p.username.as_deref(),
+            Profile::Juniper(p) => p.username.as_deref(),
+            Profile::Array(p) => p.username.as_deref(),
         }
     }
 
@@ -154,6 +168,8 @@ impl Profile {
             Profile::Zscaler(_) => "Zscaler Internet Access",
             Profile::F5(_) => "F5 BIG-IP",
             Profile::Pulse(_) => "Pulse Connect Secure",
+            Profile::Juniper(_) => "Juniper Network Connect",
+            Profile::Array(_) => "Array Networks",
         }
     }
 }
@@ -372,6 +388,90 @@ pub struct PulseProfile {
 }
 
 impl PulseProfile {
+    /// Every server, in the order to try them.
+    pub fn servers(&self) -> Vec<String> {
+        gateway_list(&self.server, &self.backup_servers)
+    }
+
+    /// The certificate trusted on one server (`host:port`): its own entry in
+    /// `trusted-certs`, else `server-cert`. `None`: the system decides.
+    pub fn trusted_cert(&self, gateway: &str) -> Option<CertFingerprint> {
+        trusted_in(&self.trusted_certs, self.server_cert, gateway)
+    }
+}
+
+/// A Juniper SSL VPN server (Network Connect).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct JuniperProfile {
+    /// Server address: `vpn.example.com`, `vpn.example.com:8443` or an `https://` URL, which
+    /// may be the server's own sign-in URL (`https://vpn.example.com/staff`).
+    pub server: String,
+    /// More servers (same forms as `server`), tried in order when the ones before cannot be
+    /// reached.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub backup_servers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    /// The realm to choose on the sign-in page. Unset: the page's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub realm: Option<String>,
+    /// The role to choose when the server offers several. Unset: asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    /// Trust exactly this certificate (its SHA-256) on every server. Unset: the system
+    /// decides (or `trusted-certs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_cert: Option<CertFingerprint>,
+    /// Certificates trusted for single servers, by `host:port`: what "Always trust" saves.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub trusted_certs: BTreeMap<String, CertFingerprint>,
+    /// Shared connection settings (see [`crate::options`]).
+    #[serde(default, skip_serializing_if = "ConnectionOptions::is_empty")]
+    pub options: ConnectionOptions,
+}
+
+impl JuniperProfile {
+    /// Every server, in the order to try them.
+    pub fn servers(&self) -> Vec<String> {
+        gateway_list(&self.server, &self.backup_servers)
+    }
+
+    /// The certificate trusted on one server (`host:port`): its own entry in
+    /// `trusted-certs`, else `server-cert`. `None`: the system decides.
+    pub fn trusted_cert(&self, gateway: &str) -> Option<CertFingerprint> {
+        trusted_in(&self.trusted_certs, self.server_cert, gateway)
+    }
+}
+
+/// An Array Networks AG SSL VPN server (experimental).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct ArrayProfile {
+    /// Server address: `vpn.example.com`, `vpn.example.com:8443` or an `https://` URL.
+    pub server: String,
+    /// More servers (same forms as `server`), tried in order when the ones before cannot be
+    /// reached.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub backup_servers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    /// The sign-in method (as the server names it). Unset: the server's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    /// Trust exactly this certificate (its SHA-256) on every server. Unset: the system
+    /// decides (or `trusted-certs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_cert: Option<CertFingerprint>,
+    /// Certificates trusted for single servers, by `host:port`: what "Always trust" saves.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub trusted_certs: BTreeMap<String, CertFingerprint>,
+    /// Shared connection settings (see [`crate::options`]).
+    #[serde(default, skip_serializing_if = "ConnectionOptions::is_empty")]
+    pub options: ConnectionOptions,
+}
+
+impl ArrayProfile {
     /// Every server, in the order to try them.
     pub fn servers(&self) -> Vec<String> {
         gateway_list(&self.server, &self.backup_servers)
@@ -1030,6 +1130,67 @@ options = { save-password = true }
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn juniper_profiles() {
+        let text = r#"
+[profile.campus]
+type = "juniper"
+server = "https://vpn.example.com/staff"
+backup-servers = ["vpn2.example.com:8443"]
+username = "a.user"
+realm = "Staff"
+role = "Engineers"
+trusted-certs = { "vpn2.example.com:8443" = "sha256:3f9a5c2e71d04b8e6a1c9f37b2e05d48c6a91f0e3b7d25a8e4c1f69b0d73a25e" }
+options = { save-password = true }
+"#;
+        let profiles = Profiles::parse(text).unwrap();
+        let Some(Profile::Juniper(campus)) = profiles.get("campus") else {
+            panic!("expected a Juniper profile");
+        };
+        assert_eq!(
+            campus.servers(),
+            ["https://vpn.example.com/staff", "vpn2.example.com:8443"]
+        );
+        assert_eq!(campus.realm.as_deref(), Some("Staff"));
+        assert_eq!(campus.role.as_deref(), Some("Engineers"));
+        assert!(campus.trusted_cert("vpn2.example.com:8443").is_some());
+        assert!(campus.trusted_cert("vpn.example.com:443").is_none());
+        assert_eq!(
+            profiles.get("campus").unwrap().kind(),
+            "Juniper Network Connect"
+        );
+        let again = Profiles::parse(&profiles.to_toml()).unwrap();
+        assert_eq!(again, profiles);
+        assert!(
+            Profiles::parse("[profile.x]\ntype = \"juniper\"\nserver = \"a\"\nrealms = 1\n")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn array_profiles() {
+        let text = r#"
+[profile.branch]
+type = "array"
+server = "vpn.example.com:8443"
+backup-servers = ["vpn2.example.com"]
+username = "a.user"
+method = "LocalDB"
+"#;
+        let profiles = Profiles::parse(text).unwrap();
+        let Some(Profile::Array(branch)) = profiles.get("branch") else {
+            panic!("expected an Array profile");
+        };
+        assert_eq!(
+            branch.servers(),
+            ["vpn.example.com:8443", "vpn2.example.com"]
+        );
+        assert_eq!(branch.method.as_deref(), Some("LocalDB"));
+        assert_eq!(profiles.get("branch").unwrap().kind(), "Array Networks");
+        let again = Profiles::parse(&profiles.to_toml()).unwrap();
+        assert_eq!(again, profiles);
     }
 
     #[test]

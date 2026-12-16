@@ -4,6 +4,7 @@
 
 pub mod anyconnect;
 pub mod applog;
+pub mod array;
 pub mod auth;
 pub mod author;
 pub mod autostart;
@@ -20,6 +21,7 @@ pub mod gateways;
 pub mod gui;
 pub mod instance;
 pub mod ipsec;
+pub mod juniper;
 pub mod keychain;
 pub mod otp;
 pub mod paths;

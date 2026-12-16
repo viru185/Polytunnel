@@ -1,0 +1,22 @@
+[package]
+name = "polytunnel-juniper"
+version = "0.1.1"
+description = "Juniper Network Connect for Polytunnel: web sign-in, the oNCP tunnel and its ESP keys."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+getrandom.workspace = true
+polytunnel-core.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+polytunnel-http.workspace = true
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+rustls.workspace = true
+
+[lints]
+workspace = true

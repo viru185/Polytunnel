@@ -15,8 +15,8 @@ use polytunnel_core::ipc;
 use polytunnel_core::options::{ConnectionOptions, OtpKind, OtpToken};
 use polytunnel_core::pin::CertFingerprint;
 use polytunnel_core::profile::{
-    AnyConnectProfile, F5Profile, FortinetIpsecProfile, FortinetSslProfile, GlobalProtectProfile,
-    Profile, PulseProfile, normalize_server,
+    AnyConnectProfile, ArrayProfile, F5Profile, FortinetIpsecProfile, FortinetSslProfile,
+    GlobalProtectProfile, JuniperProfile, Profile, PulseProfile, normalize_server,
 };
 use polytunnel_forti::FortiError;
 use polytunnel_gp::GpError;
@@ -25,6 +25,8 @@ use polytunnel_gp::portal::Gateway;
 use polytunnel_gp::prelogin::{Interface, SamlRequest};
 use polytunnel_gp::sso::{self, SsoResult};
 use polytunnel_http::{CertInfo, Reach};
+use polytunnel_juniper::JuniperError;
+use polytunnel_juniper::login::{Form as JnForm, InputKind as JnInputKind};
 
 use crate::auth::Trust;
 use crate::connections::{self, ConnectionDefaults, Prepared};
@@ -189,6 +191,8 @@ fn run(
         Profile::Zscaler(_) => unreachable!("connected above"),
         Profile::F5(p) => login_f5(name, p, events, &defaults, &secrets)?,
         Profile::Pulse(p) => login_pulse(name, p, events, &defaults, &secrets)?,
+        Profile::Juniper(p) => login_juniper(name, p, events, &defaults, &secrets)?,
+        Profile::Array(p) => login_array(name, p, events, &defaults, &secrets)?,
     };
     if cancel.load(Ordering::SeqCst) {
         return Err("cancelled".into());
@@ -1290,6 +1294,317 @@ impl polytunnel_pulse::Prompter for PulsePrompter<'_> {
     fn progress(&mut self, line: &str) {
         self.events.progress(line.to_string());
     }
+}
+
+fn login_juniper(
+    name: &str,
+    p: &JuniperProfile,
+    events: &Notifier,
+    defaults: &ConnectionDefaults,
+    secrets: &SignIn,
+) -> Result<ipc::Connect, String> {
+    let first = normalize_server(&p.server).map_err(|e| e.to_string())?;
+    let bare_host = polytunnel_core::profile::host_of(&first);
+    let prepared = prepare(
+        name,
+        &bare_host,
+        &p.options,
+        defaults,
+        secrets.keychain,
+        events,
+    )?;
+    let client = crate::juniper::client_for(p, &prepared.options);
+    let mut net = crate::juniper::Network {
+        client: &client,
+        choices: crate::juniper::choices(p),
+        options: &prepared.options,
+    };
+    let mut prompter = JnPrompter {
+        name,
+        events,
+        secrets,
+        username: p.username.clone().filter(|u| !u.trim().is_empty()),
+    };
+    let mut strict_refusal: Option<String> = None;
+    let outcome = crate::juniper::login_any(
+        p,
+        &mut net,
+        &mut |line| events.progress(line),
+        &mut |gateway, info, previous| {
+            if defaults.strict_certificates {
+                strict_refusal = Some(format!(
+                    "the certificate of {gateway} is not trusted, and Settings > Only trust \
+                     known certificates is on"
+                ));
+                return Trust::Cancel;
+            }
+            let (reply, answer) = mpsc::channel();
+            events.send(Event::Prompt(Prompt::Certificate {
+                server: gateway.to_string(),
+                info: Box::new(info.clone()),
+                previous,
+                reply,
+            }));
+            answer.recv().unwrap_or(Trust::Cancel)
+        },
+        &mut prompter,
+    );
+    for (gateway, fingerprint) in outcome.always {
+        events.send(Event::TrustCertificate {
+            profile: name.to_string(),
+            gateway,
+            fingerprint,
+        });
+    }
+    let login = outcome
+        .result
+        .map_err(|e| strict_refusal.take().unwrap_or(e))?;
+    if let Some(banner) = &login.session.banner {
+        events.progress(banner.clone());
+    }
+    crate::juniper::connect_request(name.to_string(), login, &client, &prepared)
+}
+
+/// Answers Juniper sign-in pages in the window: username and password in the sign-in dialog
+/// (or the saved password), a code from the saved token or the code dialog, a role from a
+/// numbered list, anything else in one dialog with every field.
+struct JnPrompter<'a> {
+    name: &'a str,
+    events: &'a Notifier,
+    secrets: &'a SignIn<'a>,
+    username: Option<String>,
+}
+
+impl JnPrompter<'_> {
+    /// A one-time code: the saved token's (when `use_saved`), else asked.
+    fn code(
+        &self,
+        label: &str,
+        message: Option<String>,
+        use_saved: bool,
+    ) -> Result<Secret, JuniperError> {
+        if use_saved && let Some(value) = self.secrets.code() {
+            self.events
+                .progress("Answering the code question with the saved token...");
+            return Ok(value);
+        }
+        let text = message.unwrap_or_else(|| label.to_string());
+        ask_hidden(self.events, "Verification code".into(), text).ok_or(JuniperError::Cancelled)
+    }
+}
+
+impl polytunnel_juniper::Prompter for JnPrompter<'_> {
+    fn answer(&mut self, form: &JnForm) -> Result<Vec<(String, Secret)>, JuniperError> {
+        use crate::juniper::{form_message, is_code, is_username};
+        if let Some(banner) = &form.banner {
+            self.events.progress(banner.clone());
+        }
+        let questions = &form.questions;
+        let mut message = form_message(form);
+        let user = questions.iter().position(is_username);
+        let password = questions
+            .iter()
+            .position(|i| i.kind == JnInputKind::Password && !is_code(form, i));
+        let codes: Vec<usize> = (0..questions.len())
+            .filter(|&n| is_code(form, &questions[n]))
+            .collect();
+        let others = questions.len()
+            - usize::from(user.is_some())
+            - usize::from(password.is_some())
+            - codes.len();
+        if let Some(password) = password
+            && others == 0
+            && codes.len() <= 1
+        {
+            let turned_down = form.error.is_some();
+            if turned_down {
+                message = Some(self.secrets.rejected());
+            }
+            let saved = if turned_down {
+                None
+            } else {
+                self.secrets.saved_for(self.username.as_deref())
+            };
+            let (username, secret) = match saved {
+                Some(login) => login,
+                None => self
+                    .secrets
+                    .ask(
+                        format!("Sign in to {}", self.name),
+                        message,
+                        (
+                            user.map_or("Username", |u| questions[u].label.as_str()),
+                            questions[password].label.as_str(),
+                        ),
+                        self.username.clone(),
+                    )
+                    .ok_or(JuniperError::Cancelled)?,
+            };
+            self.username = Some(username.clone());
+            let mut answers = vec![(questions[password].name.clone(), secret)];
+            if let Some(user) = user {
+                answers.push((questions[user].name.clone(), Secret::new(username)));
+            }
+            if let Some(&code) = codes.first() {
+                let label = &questions[code].label;
+                answers.push((
+                    questions[code].name.clone(),
+                    self.code(label, None, !turned_down)?,
+                ));
+            }
+            return Ok(answers);
+        }
+        if let [code] = codes.as_slice()
+            && questions.len() == 1
+        {
+            let value = self.code(&questions[*code].label, message, form.error.is_none())?;
+            return Ok(vec![(questions[*code].name.clone(), value)]);
+        }
+        // Anything else: one dialog with every question.
+        let (reply, answer) = mpsc::channel();
+        self.events.send(Event::Prompt(Prompt::Fields {
+            title: "The server needs more sign-in details".into(),
+            message: message.unwrap_or_else(|| "Answer the server's questions.".into()),
+            fields: questions
+                .iter()
+                .map(|i| (i.label.clone(), i.kind == JnInputKind::Password))
+                .collect(),
+            reply,
+        }));
+        let values = answer
+            .recv()
+            .ok()
+            .flatten()
+            .ok_or(JuniperError::Cancelled)?;
+        Ok(questions
+            .iter()
+            .zip(values)
+            .map(|(i, v)| (i.name.clone(), v))
+            .collect())
+    }
+
+    fn choose(&mut self, title: &str, choices: &[String]) -> Result<usize, JuniperError> {
+        let mut note = String::new();
+        loop {
+            let (reply, answer) = mpsc::channel();
+            self.events.send(Event::Prompt(Prompt::Fields {
+                title: title.to_string(),
+                message: format!(
+                    "{note}Type the number of the role to use:\n{}",
+                    crate::juniper::numbered(choices)
+                ),
+                fields: vec![("Role".into(), false)],
+                reply,
+            }));
+            let values = answer
+                .recv()
+                .ok()
+                .flatten()
+                .ok_or(JuniperError::Cancelled)?;
+            let typed = values
+                .first()
+                .map(|v| v.expose().to_string())
+                .unwrap_or_default();
+            if let Some(i) = crate::juniper::pick(&typed, choices) {
+                return Ok(i);
+            }
+            note = format!("\"{}\" is not one of them. ", typed.trim());
+        }
+    }
+
+    fn progress(&mut self, line: &str) {
+        self.events.progress(line.to_string());
+    }
+}
+
+fn login_array(
+    name: &str,
+    p: &ArrayProfile,
+    events: &Notifier,
+    defaults: &ConnectionDefaults,
+    secrets: &SignIn,
+) -> Result<ipc::Connect, String> {
+    let first = normalize_server(&p.server).map_err(|e| e.to_string())?;
+    // A rejected sign-in asks again (up to three times) with the reason in the dialog.
+    let host = first.trim_start_matches("https://").to_string();
+    let bare_host = polytunnel_core::profile::host_of(&first);
+    let prepared = prepare(
+        name,
+        &bare_host,
+        &p.options,
+        defaults,
+        secrets.keychain,
+        events,
+    )?;
+    let client = crate::array::client_for(p, &prepared.options);
+    let mut message: Option<String> = Some(host);
+    let mut username_shown = p.username.clone();
+    let mut tries = 0;
+    let mut strict_refusal: Option<String> = None;
+    let login = loop {
+        tries += 1;
+        let (username, password) = match secrets.saved_for(username_shown.as_deref()) {
+            Some(login) => login,
+            None => secrets
+                .ask(
+                    format!("Sign in to {name}"),
+                    message.clone(),
+                    ("Username", "Password"),
+                    username_shown.clone(),
+                )
+                .ok_or("cancelled")?,
+        };
+        username_shown = Some(username.clone());
+        let mut net = crate::array::Network {
+            client: &client,
+            method: crate::array::method(p),
+            options: &prepared.options,
+        };
+        let outcome = crate::array::login_any(
+            p,
+            &username,
+            &password,
+            &mut net,
+            &mut |line| events.progress(line),
+            &mut |gateway, info, previous| {
+                if defaults.strict_certificates {
+                    strict_refusal = Some(format!(
+                        "the certificate of {gateway} is not trusted, and Settings > Only \
+                         trust known certificates is on"
+                    ));
+                    return Trust::Cancel;
+                }
+                let (reply, answer) = mpsc::channel();
+                events.send(Event::Prompt(Prompt::Certificate {
+                    server: gateway.to_string(),
+                    info: Box::new(info.clone()),
+                    previous,
+                    reply,
+                }));
+                answer.recv().unwrap_or(Trust::Cancel)
+            },
+        );
+        for (gateway, fingerprint) in outcome.always {
+            events.send(Event::TrustCertificate {
+                profile: name.to_string(),
+                gateway,
+                fingerprint,
+            });
+        }
+        match outcome.result {
+            Ok(login) => break login,
+            Err(e @ polytunnel_array::ArrayError::AuthFailed(_)) if tries < 3 => {
+                events.progress(format!("The server rejected the sign-in: {e}"));
+                message = Some(secrets.rejected());
+            }
+            Err(e) => {
+                return Err(strict_refusal
+                    .take()
+                    .unwrap_or_else(|| crate::array::describe(&e)));
+            }
+        }
+    };
+    crate::array::connect_request(name.to_string(), login, &client, &prepared)
 }
 
 /// Is `error` the gateway turning the username or password down (worth asking again)?

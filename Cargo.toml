@@ -56,12 +56,14 @@ interprocess.workspace = true
 lexopt.workspace = true
 native-tls.workspace = true
 polytunnel-anyconnect.workspace = true
+polytunnel-array.workspace = true
 polytunnel-core.workspace = true
 polytunnel-f5.workspace = true
 polytunnel-forti.workspace = true
 polytunnel-gp.workspace = true
 polytunnel-http.workspace = true
 polytunnel-pulse.workspace = true
+polytunnel-juniper.workspace = true
 rpassword.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -125,6 +127,7 @@ resolver = "3"
 # Listed explicitly (no globs): release-please reads this list to bump every member in lockstep.
 members = [
     "crates/polytunnel-anyconnect",
+    "crates/polytunnel-array",
     "crates/polytunnel-core",
     "crates/polytunnel-daemon",
     "crates/polytunnel-esp",
@@ -133,6 +136,7 @@ members = [
     "crates/polytunnel-gp",
     "crates/polytunnel-http",
     "crates/polytunnel-ike",
+    "crates/polytunnel-juniper",
     "crates/polytunnel-net",
     "crates/polytunnel-pulse",
     "crates/polytunnel-sso",
@@ -140,6 +144,7 @@ members = [
 ]
 default-members = [
     ".",
+    "crates/polytunnel-array",
     "crates/polytunnel-core",
     "crates/polytunnel-daemon",
     "crates/polytunnel-esp",
@@ -147,6 +152,7 @@ default-members = [
     "crates/polytunnel-gp",
     "crates/polytunnel-http",
     "crates/polytunnel-ike",
+    "crates/polytunnel-juniper",
     "crates/polytunnel-net",
     "crates/polytunnel-pulse",
     "crates/polytunnel-sso",
@@ -161,6 +167,7 @@ repository = "https://github.com/viru185/Polytunnel"
 [workspace.dependencies]
 # Internal crates (never published, so no version requirement).
 polytunnel-anyconnect = { path = "crates/polytunnel-anyconnect" }
+polytunnel-array = { path = "crates/polytunnel-array" }
 polytunnel-core = { path = "crates/polytunnel-core" }
 polytunnel-esp = { path = "crates/polytunnel-esp" }
 polytunnel-f5 = { path = "crates/polytunnel-f5" }
@@ -168,6 +175,7 @@ polytunnel-forti = { path = "crates/polytunnel-forti" }
 polytunnel-gp = { path = "crates/polytunnel-gp" }
 polytunnel-http = { path = "crates/polytunnel-http" }
 polytunnel-ike = { path = "crates/polytunnel-ike" }
+polytunnel-juniper = { path = "crates/polytunnel-juniper" }
 polytunnel-net = { path = "crates/polytunnel-net" }
 polytunnel-pulse = { path = "crates/polytunnel-pulse" }
 
