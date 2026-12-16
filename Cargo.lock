@@ -3858,7 +3858,7 @@ dependencies = [
  "toml",
  "tray-icon",
  "widestring",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
  "winit",
  "winresource",
  "zeroize",
@@ -3929,7 +3929,7 @@ dependencies = [
  "tokio-native-tls",
  "widestring",
  "windows-service",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
  "wmi",
  "zeroize",
 ]
@@ -4045,7 +4045,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tun-rs",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
