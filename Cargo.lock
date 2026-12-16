@@ -3880,7 +3880,7 @@ dependencies = [
 name = "polytunnel-array"
 version = "0.1.1"
 dependencies = [
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "polytunnel-core",
  "polytunnel-http",
  "rcgen",
@@ -4029,7 +4029,7 @@ dependencies = [
 name = "polytunnel-juniper"
 version = "0.1.1"
 dependencies = [
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "polytunnel-core",
  "polytunnel-http",
  "rcgen",
