@@ -56,6 +56,7 @@ interprocess.workspace = true
 lexopt.workspace = true
 native-tls.workspace = true
 polytunnel-anyconnect.workspace = true
+polytunnel-array.workspace = true
 polytunnel-core.workspace = true
 polytunnel-f5.workspace = true
 polytunnel-forti.workspace = true
@@ -126,6 +127,7 @@ resolver = "3"
 # Listed explicitly (no globs): release-please reads this list to bump every member in lockstep.
 members = [
     "crates/polytunnel-anyconnect",
+    "crates/polytunnel-array",
     "crates/polytunnel-core",
     "crates/polytunnel-daemon",
     "crates/polytunnel-esp",
@@ -142,6 +144,7 @@ members = [
 ]
 default-members = [
     ".",
+    "crates/polytunnel-array",
     "crates/polytunnel-core",
     "crates/polytunnel-daemon",
     "crates/polytunnel-esp",
@@ -164,6 +167,7 @@ repository = "https://github.com/viru185/Polytunnel"
 [workspace.dependencies]
 # Internal crates (never published, so no version requirement).
 polytunnel-anyconnect = { path = "crates/polytunnel-anyconnect" }
+polytunnel-array = { path = "crates/polytunnel-array" }
 polytunnel-core = { path = "crates/polytunnel-core" }
 polytunnel-esp = { path = "crates/polytunnel-esp" }
 polytunnel-f5 = { path = "crates/polytunnel-f5" }

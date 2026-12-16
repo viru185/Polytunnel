@@ -17,7 +17,7 @@ use crate::profile::{
     normalize_server, parse_ipv4_network, valid_host,
 };
 
-pub const PROTOCOL_VERSION: u32 = 7;
+pub const PROTOCOL_VERSION: u32 = 8;
 
 /// Largest frame accepted in either direction (a connect request may carry a CA bundle and
 /// a client certificate).
@@ -93,6 +93,7 @@ pub enum Connect {
     F5(Box<F5Connect>),
     Pulse(Box<PulseConnect>),
     Juniper(Box<JuniperConnect>),
+    Array(Box<ArrayConnect>),
 }
 
 /// Facts about the client the gateway expects with every request.
@@ -228,6 +229,26 @@ pub struct JuniperConnect {
     pub user_agent: String,
     /// Use ESP (UDP) when the server offers it, with TLS as the fallback.
     pub allow_esp: bool,
+    #[serde(default)]
+    pub options: TunnelOptions,
+}
+
+/// A signed-in Array Networks session to bring up (experimental).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArrayConnect {
+    pub profile: String,
+    /// `https://host[:port]` of the server that signed in.
+    pub server: String,
+    /// The session's cookies (`ANsession...=...`), as the `Cookie` header sends them.
+    pub cookies: Secret,
+    /// The profile's trusted certificate for this server, if it names one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_cert: Option<crate::pin::CertFingerprint>,
+    /// This computer's name (sent when the tunnel starts).
+    pub computer: String,
+    /// The user agent the sign-in used; the tunnel sends the same.
+    pub user_agent: String,
     #[serde(default)]
     pub options: TunnelOptions,
 }
@@ -726,6 +747,20 @@ impl Connect {
                 )?;
                 jn.options.validate()
             }
+            Connect::Array(ar) => {
+                check(printable(&ar.profile, 128), "profile name")?;
+                check_server(&ar.server, "server")?;
+                check(
+                    !ar.cookies.is_empty() && printable(ar.cookies.expose(), 8192),
+                    "cookies",
+                )?;
+                check(printable(&ar.computer, 256), "computer name")?;
+                check(
+                    !ar.user_agent.is_empty() && printable(&ar.user_agent, 256),
+                    "user agent",
+                )?;
+                ar.options.validate()
+            }
         }
     }
 
@@ -738,6 +773,7 @@ impl Connect {
             Connect::F5(c) => &c.profile,
             Connect::Pulse(c) => &c.profile,
             Connect::Juniper(c) => &c.profile,
+            Connect::Array(c) => &c.profile,
         }
     }
 }
@@ -1049,6 +1085,34 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<Connect>(&json).unwrap(),
             Connect::Juniper(Box::new(good))
+        );
+    }
+
+    #[test]
+    fn array_requests_are_checked() {
+        let good = ArrayConnect {
+            profile: "branch".into(),
+            server: "https://vpn.example.com:8443".into(),
+            cookies: Secret::new("ANsession01=FAKE"),
+            server_cert: None,
+            computer: "laptop".into(),
+            user_agent: "Mozilla/5.0 (compatible; Polytunnel 0.0.0)".into(),
+            options: TunnelOptions::default(),
+        };
+        let check = |change: fn(&mut ArrayConnect)| {
+            let mut c = good.clone();
+            change(&mut c);
+            Connect::Array(Box::new(c)).validate()
+        };
+        assert_eq!(check(|_| {}), Ok(()));
+        assert!(check(|c| c.server = "vpn.example.com".into()).is_err());
+        assert!(check(|c| c.cookies = Secret::new("")).is_err());
+        assert!(check(|c| c.cookies = Secret::new("a=1\r\nX: y")).is_err());
+        assert!(check(|c| c.user_agent = String::new()).is_err());
+        let json = serde_json::to_string(&Connect::Array(Box::new(good.clone()))).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Connect>(&json).unwrap(),
+            Connect::Array(Box::new(good))
         );
     }
 

@@ -4,6 +4,7 @@
 
 pub mod anyconnect;
 pub mod applog;
+pub mod array;
 pub mod auth;
 pub mod author;
 pub mod autostart;

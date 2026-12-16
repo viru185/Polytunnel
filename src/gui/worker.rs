@@ -15,8 +15,8 @@ use polytunnel_core::ipc;
 use polytunnel_core::options::{ConnectionOptions, OtpKind, OtpToken};
 use polytunnel_core::pin::CertFingerprint;
 use polytunnel_core::profile::{
-    AnyConnectProfile, F5Profile, FortinetIpsecProfile, FortinetSslProfile, GlobalProtectProfile,
-    JuniperProfile, Profile, PulseProfile, normalize_server,
+    AnyConnectProfile, ArrayProfile, F5Profile, FortinetIpsecProfile, FortinetSslProfile,
+    GlobalProtectProfile, JuniperProfile, Profile, PulseProfile, normalize_server,
 };
 use polytunnel_forti::FortiError;
 use polytunnel_gp::GpError;
@@ -192,6 +192,7 @@ fn run(
         Profile::F5(p) => login_f5(name, p, events, &defaults, &secrets)?,
         Profile::Pulse(p) => login_pulse(name, p, events, &defaults, &secrets)?,
         Profile::Juniper(p) => login_juniper(name, p, events, &defaults, &secrets)?,
+        Profile::Array(p) => login_array(name, p, events, &defaults, &secrets)?,
     };
     if cancel.load(Ordering::SeqCst) {
         return Err("cancelled".into());
@@ -1514,6 +1515,96 @@ impl polytunnel_juniper::Prompter for JnPrompter<'_> {
     fn progress(&mut self, line: &str) {
         self.events.progress(line.to_string());
     }
+}
+
+fn login_array(
+    name: &str,
+    p: &ArrayProfile,
+    events: &Notifier,
+    defaults: &ConnectionDefaults,
+    secrets: &SignIn,
+) -> Result<ipc::Connect, String> {
+    let first = normalize_server(&p.server).map_err(|e| e.to_string())?;
+    // A rejected sign-in asks again (up to three times) with the reason in the dialog.
+    let host = first.trim_start_matches("https://").to_string();
+    let bare_host = polytunnel_core::profile::host_of(&first);
+    let prepared = prepare(
+        name,
+        &bare_host,
+        &p.options,
+        defaults,
+        secrets.keychain,
+        events,
+    )?;
+    let client = crate::array::client_for(p, &prepared.options);
+    let mut message: Option<String> = Some(host);
+    let mut username_shown = p.username.clone();
+    let mut tries = 0;
+    let mut strict_refusal: Option<String> = None;
+    let login = loop {
+        tries += 1;
+        let (username, password) = match secrets.saved_for(username_shown.as_deref()) {
+            Some(login) => login,
+            None => secrets
+                .ask(
+                    format!("Sign in to {name}"),
+                    message.clone(),
+                    ("Username", "Password"),
+                    username_shown.clone(),
+                )
+                .ok_or("cancelled")?,
+        };
+        username_shown = Some(username.clone());
+        let mut net = crate::array::Network {
+            client: &client,
+            method: crate::array::method(p),
+            options: &prepared.options,
+        };
+        let outcome = crate::array::login_any(
+            p,
+            &username,
+            &password,
+            &mut net,
+            &mut |line| events.progress(line),
+            &mut |gateway, info, previous| {
+                if defaults.strict_certificates {
+                    strict_refusal = Some(format!(
+                        "the certificate of {gateway} is not trusted, and Settings > Only \
+                         trust known certificates is on"
+                    ));
+                    return Trust::Cancel;
+                }
+                let (reply, answer) = mpsc::channel();
+                events.send(Event::Prompt(Prompt::Certificate {
+                    server: gateway.to_string(),
+                    info: Box::new(info.clone()),
+                    previous,
+                    reply,
+                }));
+                answer.recv().unwrap_or(Trust::Cancel)
+            },
+        );
+        for (gateway, fingerprint) in outcome.always {
+            events.send(Event::TrustCertificate {
+                profile: name.to_string(),
+                gateway,
+                fingerprint,
+            });
+        }
+        match outcome.result {
+            Ok(login) => break login,
+            Err(e @ polytunnel_array::ArrayError::AuthFailed(_)) if tries < 3 => {
+                events.progress(format!("The server rejected the sign-in: {e}"));
+                message = Some(secrets.rejected());
+            }
+            Err(e) => {
+                return Err(strict_refusal
+                    .take()
+                    .unwrap_or_else(|| crate::array::describe(&e)));
+            }
+        }
+    };
+    crate::array::connect_request(name.to_string(), login, &client, &prepared)
 }
 
 /// Is `error` the gateway turning the username or password down (worth asking again)?

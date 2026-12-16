@@ -7,6 +7,7 @@
 //! `main.rs` only collects the arguments and calls [`run`].
 
 pub mod anyconnect;
+pub mod array;
 pub mod author;
 pub mod cli;
 pub mod common;
