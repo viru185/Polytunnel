@@ -87,7 +87,7 @@ impl Shot {
 
 /// A 32-bit, top-down BMP: no encoder needed.
 fn write_bmp(path: &std::path::Path, image: &eframe::egui::ColorImage) -> std::io::Result<()> {
-    let [w, h] = image.size;
+    let [w, h] = image.resolution();
     let (w, h) = (w as u32, h as u32);
     let data = w * h * 4;
     let mut out = Vec::with_capacity(54 + data as usize);
@@ -103,7 +103,7 @@ fn write_bmp(path: &std::path::Path, image: &eframe::egui::ColorImage) -> std::i
     out.extend_from_slice(&[0; 4]);
     out.extend_from_slice(&data.to_le_bytes());
     out.extend_from_slice(&[0; 16]);
-    for pixel in &image.pixels {
+    for pixel in image.pixels() {
         let [r, g, b, a] = pixel.to_srgba_unmultiplied();
         out.extend_from_slice(&[b, g, r, a]);
     }
