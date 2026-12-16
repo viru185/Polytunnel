@@ -65,7 +65,12 @@ pub fn run_window_with(connect: Option<String>) -> i32 {
     // Debug screenshots run beside an installed Polytunnel without handing off to its window
     // or starting a tray.
     let shot = debug_env("POLYTUNNEL_SHOT").is_some();
-    let instance = match if shot { Ok(None) } else { instance::claim(Role::Gui) } {
+    let claimed = if shot {
+        Ok(None)
+    } else {
+        instance::claim(Role::Gui)
+    };
+    let instance = match claimed {
         Ok(None) if shot => None,
         Ok(Some(instance)) => Some(instance),
         Ok(None) => {
