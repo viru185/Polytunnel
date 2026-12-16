@@ -62,6 +62,7 @@ fn ikev1(psk: String, password: String, esp_lifetime: u32) -> IpsecConnect {
         remote_id: None,
         transport: IpsecTransport::Udp,
         tcp_port: 443,
+        options: Default::default(),
     }
 }
 

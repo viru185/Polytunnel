@@ -44,6 +44,10 @@ pub struct Prefs {
     /// The profile connected with last (Home opens on it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_profile: Option<String>,
+    /// Connection defaults (Settings > Network and more); the command line reads them too
+    /// (see [`crate::connections`]).
+    #[serde(default)]
+    pub connections: crate::connections::ConnectionDefaults,
 }
 
 impl Default for Prefs {
@@ -54,6 +58,7 @@ impl Default for Prefs {
             window: None,
             close_hint_shown: false,
             last_profile: None,
+            connections: crate::connections::ConnectionDefaults::default(),
         }
     }
 }
@@ -243,6 +248,12 @@ mod tests {
             }),
             close_hint_shown: true,
             last_profile: Some("Work".into()),
+            connections: crate::connections::ConnectionDefaults {
+                proxy: polytunnel_core::options::ProxyMode::System,
+                hide_on_connect: true,
+                connect_on_start: Some("Work".into()),
+                ..Default::default()
+            },
         };
         let text = toml::to_string(&prefs).unwrap();
         assert!(text.contains("appearance = \"dark\""));

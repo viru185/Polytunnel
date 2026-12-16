@@ -34,11 +34,14 @@ const IPSEC_SIGN_IN: Section = Section {
     fields: &[
         USERNAME,
         field(FieldId::AskedWhenConnecting, "Pre-shared key"),
+        field(FieldId::SavePassword, "Save password"),
+        field(FieldId::Codes, "Authenticator codes"),
     ],
     summary: "",
 };
 
 const IPSEC_ADVANCED: &[super::Field] = &[
+    field(FieldId::Network, "Network"),
     field(FieldId::Pfs, "Perfect forward secrecy"),
     field(FieldId::DhGroup, "Key exchange group"),
     field_help(
@@ -70,23 +73,31 @@ pub const INTEGRATION: Integration = Integration {
                 GATEWAYS,
                 Section {
                     kind: SectionKind::SignIn,
-                    fields: &[USERNAME],
+                    fields: &[
+                        USERNAME,
+                        field(FieldId::SavePassword, "Save password"),
+                        field(FieldId::Codes, "Authenticator codes"),
+                        field(FieldId::ClientCert, "Sign-in certificate"),
+                    ],
                     summary: "",
                 },
                 Section {
                     kind: SectionKind::Security,
-                    fields: &[field(FieldId::TrustedCertificates, "Trusted certificates")],
+                    fields: &[
+                        field(FieldId::TrustedCertificates, "Trusted certificates"),
+                        field(FieldId::AddPin, "Add a fingerprint"),
+                        field(FieldId::CaCert, "IT's root certificate"),
+                    ],
                     summary: "",
                 },
                 Section {
                     kind: SectionKind::Advanced,
-                    fields: &[field_help(
-                        FieldId::Realm,
-                        "Realm",
-                        "None",
-                        "Only if IT gave you one.",
-                    )],
-                    summary: "Realm",
+                    fields: &[
+                        field_help(FieldId::Realm, "Realm", "None", "Only if IT gave you one."),
+                        field(FieldId::Network, "Network"),
+                        field(FieldId::Identity, "Identity"),
+                    ],
+                    summary: "Realm, proxy, network",
                 },
             ],
         },
@@ -106,7 +117,7 @@ pub const INTEGRATION: Integration = Integration {
                 Section {
                     kind: SectionKind::Advanced,
                     fields: IPSEC_ADVANCED,
-                    summary: "Forward secrecy, key exchange",
+                    summary: "Network, forward secrecy, key exchange",
                 },
             ],
         },
@@ -126,7 +137,7 @@ pub const INTEGRATION: Integration = Integration {
                 Section {
                     kind: SectionKind::Advanced,
                     fields: IPSEC_ADVANCED,
-                    summary: "Forward secrecy, key exchange, TCP",
+                    summary: "Network, forward secrecy, key exchange, TCP",
                 },
             ],
         },

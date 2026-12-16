@@ -119,6 +119,20 @@ pub enum FieldId {
     DhGroup,
     LocalId,
     Tcp,
+    /// Save the password in the OS keychain.
+    SavePassword,
+    /// The authenticator token that answers code questions.
+    Codes,
+    /// A client certificate for sign-in.
+    ClientCert,
+    /// The organization's CA certificate.
+    CaCert,
+    /// "Add a fingerprint" to the trusted certificates by hand.
+    AddPin,
+    /// Network: UDP, proxy, reconnecting, IPv6, networks, MTU.
+    Network,
+    /// The user agent, computer name, server address and name, old encryption.
+    Identity,
 }
 
 pub const fn field(id: FieldId, label: &'static str) -> Field {

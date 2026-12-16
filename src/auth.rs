@@ -4,6 +4,7 @@ use std::fs;
 use std::io::{self, IsTerminal};
 
 use polytunnel_core::Secret;
+use polytunnel_core::ipc::TunnelOptions;
 use polytunnel_core::pin::CertFingerprint;
 use polytunnel_core::profile::{
     FortinetSslProfile, GlobalProtectProfile, Profile, Profiles, gateway_key, normalize_server,
@@ -12,20 +13,28 @@ use polytunnel_forti::FortiError;
 use polytunnel_forti::login::TokenChallenge;
 use polytunnel_gp::ClientInfo;
 use polytunnel_gp::flow::{self, LoginOptions, LoginResult};
-use polytunnel_http::CertInfo;
 use polytunnel_http::x509::Validity;
+use polytunnel_http::{CertInfo, Reach};
 
 use crate::cli::{AuthArgs, AuthTarget};
 use crate::connect::CANCELLED;
+use crate::connections::{self, Prepared};
 use crate::emit::{self, LoginOutput};
 use crate::gateways::GatewayPrefs;
+use crate::keychain::{self, Item};
 use crate::prompter::{self, CliPrompter, SsoMode};
 use crate::{paths, profiles_file, sysinfo};
 
 pub fn run(args: &AuthArgs) -> i32 {
     let result = resolve(args).and_then(|profile| match profile {
-        Profile::GlobalProtect(p) => login_gp(&p, args),
-        Profile::FortinetSsl(p) => login_fortinet(&p, profile_name(args)),
+        Profile::GlobalProtect(p) => {
+            let prepared = cli_prepare(args, &p.portal, &p.options)?;
+            login_gp(&p, args, &prepared)
+        }
+        Profile::FortinetSsl(p) => {
+            let prepared = cli_prepare(args, &p.server, &p.options)?;
+            login_fortinet(&p, profile_name(args), &prepared)
+        }
         Profile::FortinetIpsec(_) => Err(
             "IPsec has no web login to hand to another client; connect with              'polytunnel connect <profile>' instead"
                 .into(),
@@ -42,6 +51,42 @@ pub fn run(args: &AuthArgs) -> i32 {
             1
         }
     }
+}
+
+/// The profile's connection settings on the app's defaults, for the command line: asks for
+/// the client certificate's password on the terminal when it isn't saved.
+pub(crate) fn cli_prepare(
+    args: &AuthArgs,
+    server: &str,
+    options: &polytunnel_core::options::ConnectionOptions,
+) -> Result<Prepared, String> {
+    let name = profile_name(args).unwrap_or_default();
+    let keychain = keychain::native();
+    let password = if connections::needs_cert_password(name, options, &*keychain) {
+        Some(prompter::ask_secret("Certificate password: ").map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
+    connections::prepare(
+        name,
+        &polytunnel_core::profile::host_of(server),
+        options,
+        &connections::load_defaults(),
+        &*keychain,
+        password,
+    )
+}
+
+/// The password saved for profile `name` (when it saves one), or asks on the terminal.
+pub(crate) fn saved_or_ask(name: Option<&str>, save: bool) -> Result<Secret, String> {
+    if save
+        && let Some(name) = name
+        && let Some(password) = keychain::load(&*keychain::native(), name, Item::Password)
+    {
+        eprintln!("Using the saved password.");
+        return Ok(password);
+    }
+    prompter::ask_secret("Password: ").map_err(|e| e.to_string())
 }
 
 /// The profile to use, with command-line overrides applied.
@@ -140,8 +185,20 @@ pub(crate) struct GpLogin {
     pub result: LoginResult,
 }
 
-pub(crate) fn gp_login(profile: &GlobalProtectProfile, args: &AuthArgs) -> Result<GpLogin, String> {
-    let client = sysinfo::client_info(profile.client_os, profile.client_version.clone());
+pub(crate) fn gp_login(
+    profile: &GlobalProtectProfile,
+    args: &AuthArgs,
+    prepared: &Prepared,
+) -> Result<GpLogin, String> {
+    let mut client = sysinfo::client_info(profile.client_os, profile.client_version.clone());
+    if let Some(name) = profile
+        .options
+        .hostname
+        .clone()
+        .filter(|h| !h.trim().is_empty())
+    {
+        client.computer = name;
+    }
     let options = LoginOptions {
         portal: profile.portal.clone(),
         username: profile.username.clone(),
@@ -161,8 +218,9 @@ pub(crate) fn gp_login(profile: &GlobalProtectProfile, args: &AuthArgs) -> Resul
         method: profile.probe.unwrap_or_default(),
     };
     let mut prompter = CliPrompter::new(mode, args.browser, prefs);
+    let portal_host = polytunnel_core::profile::host_of(&profile.portal);
     let result = flow::login(
-        &crate::trace::transport(None),
+        &crate::trace::transport_reach(&Reach::new(None, &prepared.options, &portal_host)),
         &client,
         &options,
         &mut prompter,
@@ -171,8 +229,12 @@ pub(crate) fn gp_login(profile: &GlobalProtectProfile, args: &AuthArgs) -> Resul
     Ok(GpLogin { client, result })
 }
 
-fn login_gp(profile: &GlobalProtectProfile, args: &AuthArgs) -> Result<LoginOutput, String> {
-    let GpLogin { client, result } = gp_login(profile, args)?;
+fn login_gp(
+    profile: &GlobalProtectProfile,
+    args: &AuthArgs,
+    prepared: &Prepared,
+) -> Result<LoginOutput, String> {
+    let GpLogin { client, result } = gp_login(profile, args, prepared)?;
     Ok(LoginOutput {
         protocol: "gp",
         host: result.session.gateway.clone(),
@@ -287,6 +349,7 @@ trait FortiNet {
 struct Network<'a> {
     username: &'a str,
     password: &'a Secret,
+    options: &'a TunnelOptions,
     ask_token: &'a mut dyn FnMut(&TokenChallenge) -> Result<Secret, FortiError>,
 }
 
@@ -297,8 +360,9 @@ impl FortiNet for Network<'_> {
         realm: &str,
         pin: Option<CertFingerprint>,
     ) -> Result<Secret, FortiError> {
+        let host = polytunnel_core::profile::host_of(base);
         polytunnel_forti::login(
-            &crate::trace::transport(pin),
+            &crate::trace::transport_reach(&Reach::new(pin, self.options, &host)),
             base,
             self.username,
             self.password,
@@ -308,6 +372,10 @@ impl FortiNet for Network<'_> {
     }
 
     fn certificate(&mut self, host: &str, port: u16, pinned: bool) -> Option<CertInfo> {
+        // Through a proxy the certificate can't be fetched directly; the error stands.
+        if self.options.proxy.is_some() {
+            return None;
+        }
         if pinned {
             polytunnel_http::server_certificate(host, port)
         } else {
@@ -329,6 +397,7 @@ pub(crate) fn forti_login_any(
     profile: &FortinetSslProfile,
     username: &str,
     password: &Secret,
+    options: &TunnelOptions,
     progress: &mut dyn FnMut(String),
     on_untrusted: &mut dyn FnMut(&str, &CertInfo, Option<CertFingerprint>) -> Trust,
     ask_token: &mut dyn FnMut(&TokenChallenge) -> Result<Secret, FortiError>,
@@ -336,6 +405,7 @@ pub(crate) fn forti_login_any(
     let mut network = Network {
         username,
         password,
+        options,
         ask_token,
     };
     forti_login_with(profile, progress, on_untrusted, &mut network)
@@ -553,28 +623,49 @@ fn trust_answer(answer: &str, can_save: bool) -> Trust {
 pub(crate) fn forti_login(
     profile: &FortinetSslProfile,
     saved_as: Option<&str>,
+    prepared: &Prepared,
 ) -> Result<FortiLogin, String> {
     let username = match &profile.username {
         Some(u) => u.clone(),
         None => prompter::ask("Username: ").map_err(|e| e.to_string())?,
     };
-    let password = prompter::ask_secret("Password: ").map_err(|e| e.to_string())?;
+    let saves = profile.username.is_some() && profile.options.save_password;
+    let password = saved_or_ask(saved_as, saves)?;
+    let mut token = saved_token(saved_as, &profile.options);
+    let strict = connections::load_defaults().strict_certificates;
     let mut refused = None;
     let outcome = forti_login_any(
         profile,
         &username,
         &password,
+        &prepared.options,
         &mut |line| eprintln!("{line}"),
-        &mut |gateway, info, previous| ask_trust(gateway, info, previous, saved_as, &mut refused),
+        &mut |gateway, info, previous| {
+            if strict {
+                refused = Some(format!(
+                    "the certificate of {gateway} is not trusted, and only known certificates \
+                     are trusted (strict-certificates in ui.toml)"
+                ));
+                return Trust::Cancel;
+            }
+            ask_trust(gateway, info, previous, saved_as, &mut refused)
+        },
         &mut |challenge| {
             if let Some(message) = &challenge.message {
                 eprintln!("{message}");
             }
-            let hint = match challenge.token_info.as_deref() {
-                Some(kind) if kind.contains("push") => {
-                    " (approve the push notification, then press Enter)"
-                }
-                _ => "",
+            let push = challenge
+                .token_info
+                .as_deref()
+                .is_some_and(|kind| kind.contains("push"));
+            if !push && let Some(code) = token.take() {
+                eprintln!("Answering with the saved authenticator token.");
+                return Ok(code);
+            }
+            let hint = if push {
+                " (approve the push notification, then press Enter)"
+            } else {
+                ""
             };
             prompter::ask_secret(&format!("Code{hint}: ")).map_err(|_| FortiError::Cancelled)
         },
@@ -599,16 +690,35 @@ pub(crate) fn forti_login(
     })
 }
 
+/// The saved authenticator token's code now, for profile `name`. A counter-based token's
+/// counter moves on in the profiles file.
+pub(crate) fn saved_token(
+    name: Option<&str>,
+    options: &polytunnel_core::options::ConnectionOptions,
+) -> Option<Secret> {
+    let name = name?;
+    let token = options.otp.clone()?;
+    let secret = keychain::load(&*keychain::native(), name, Item::Otp)?;
+    let code = crate::otp::code_now(&secret, &token).ok()?;
+    if token.kind == polytunnel_core::options::OtpKind::Hotp
+        && let Err(e) = profiles_file::set_otp_counter(name, token.counter + 1)
+    {
+        eprintln!("polytunnel: could not save the token's counter: {e}");
+    }
+    Some(Secret::new(code))
+}
+
 fn login_fortinet(
     profile: &FortinetSslProfile,
     saved_as: Option<&str>,
+    prepared: &Prepared,
 ) -> Result<LoginOutput, String> {
     let FortiLogin {
         base,
         username,
         cookie,
         ..
-    } = forti_login(profile, saved_as)?;
+    } = forti_login(profile, saved_as, prepared)?;
     Ok(LoginOutput {
         protocol: "fortinet",
         host: base,

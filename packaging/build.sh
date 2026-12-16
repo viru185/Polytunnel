@@ -32,6 +32,15 @@ native() {
 ' "$1"; fi
 }
 
+# Unpacks a zip: unzip where installed, else 7-Zip (Windows runners no longer have unzip).
+extract_zip() {
+    if command -v unzip > /dev/null; then
+        unzip -q "$1" -d "$2"
+    else
+        7z x -y "-o$(native "$2")" "$(native "$1")" > /dev/null
+    fi
+}
+
 notices="$work/THIRD-PARTY-NOTICES.txt"
 if [ -n "${NOTICES:-}" ]; then
     cp "$NOTICES" "$notices"
@@ -48,7 +57,7 @@ windows() {
     esac
     curl -sSfL -o "$work/wintun.zip" "$WINTUN_URL"
     echo "$WINTUN_SHA256  $work/wintun.zip" | sha256 -c -
-    unzip -q "$work/wintun.zip" -d "$work"
+    extract_zip "$work/wintun.zip" "$work"
 
     dotnet tool restore > /dev/null
     dotnet wix build packaging/windows/Polytunnel.wxs packaging/windows/ui.wxs -arch "$arch" \

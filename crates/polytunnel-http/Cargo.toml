@@ -9,11 +9,13 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+base64.workspace = true
 form_urlencoded.workspace = true
 native-tls.workspace = true
 polytunnel-core.workspace = true
 sha2.workspace = true
 ureq.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 polytunnel-forti.workspace = true

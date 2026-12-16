@@ -5,8 +5,8 @@ use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use polytunnel_core::pin::CertFingerprint;
-use polytunnel_http::UreqTransport;
 use polytunnel_http::trace::Traced;
+use polytunnel_http::{Reach, UreqTransport};
 
 use crate::paths;
 
@@ -34,4 +34,15 @@ pub fn transport_to(
         .flatten()
         .map(|dir| dir.join("trace.log"));
     Traced::new(UreqTransport::configured(pin, server), path)
+}
+
+/// Like [`transport`], as `reach` says (the profile's proxy, TLS settings and user agent;
+/// see `common::reach`).
+pub fn transport_reach(reach: &Reach) -> Traced<UreqTransport> {
+    let path = ON
+        .load(Ordering::Relaxed)
+        .then(|| paths::ensure_state_dir().ok())
+        .flatten()
+        .map(|dir| dir.join("trace.log"));
+    Traced::new(UreqTransport::reach(reach), path)
 }

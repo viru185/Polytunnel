@@ -8,8 +8,11 @@ window shows and edits its profiles). This page lists every place you touch, in 
 
 - Add a `Profile` variant with its own struct, using `#[serde(rename_all = "kebab-case",
   deny_unknown_fields)]` like the others.
-- Keep secrets out of it: passwords and pre-shared keys are asked when connecting and never
-  saved.
+- Keep secrets out of it: passwords and pre-shared keys are asked when connecting, or saved
+  in the OS keychain when the user turns on Save password (`src/keychain.rs`, ADR 0006).
+- Add an `options: ConnectionOptions` field (`#[serde(default)]`) so the profile gets the
+  shared connection settings, and list in `src/gui/options_form.rs` (`caps`) which of them
+  your engine honours.
 - Add TOML round-trip tests.
 
 ## 2. The connect request (`crates/polytunnel-core/src/ipc.rs`)

@@ -7,6 +7,7 @@
 use eframe::egui::{self, Align2, Color32, CornerRadius, Margin, Rect, Sense, Stroke, Ui, vec2};
 
 use polytunnel_core::Secret;
+use polytunnel_core::options::{OtpAlgorithm, OtpKind, OtpToken};
 use polytunnel_core::pin::CertFingerprint;
 use polytunnel_http::CertInfo;
 
@@ -14,7 +15,8 @@ use super::icons::{self, Icon};
 use super::widgets::{self, Kind as Button};
 use super::{App, Confirm, Job, PromptUi, theme};
 use crate::auth::{self, Trust};
-use crate::connect;
+use crate::keychain::Item;
+use crate::{connect, otp};
 
 /// The dialogs' frame.
 fn frame(ctx: &egui::Context) -> egui::Frame {
@@ -392,6 +394,7 @@ impl App {
                             password_label,
                             username,
                             password,
+                            save,
                             reply,
                             focused,
                         } => {
@@ -419,14 +422,19 @@ impl App {
                                 }
                                 *focused = true;
                             }
+                            if let Some(save) = save {
+                                ui.add_space(12.0);
+                                widgets::checkbox(ui, save, "Save password");
+                            }
                             let ready = !username.trim().is_empty() && !password.is_empty();
                             let answer =
                                 actions(ui, ("Sign in", Button::Primary, ready), &["Cancel"]);
                             if answer == Some(0) || (ready && enter) {
-                                let _ = reply.send(Some((
-                                    username.trim().to_string(),
-                                    Secret::new(std::mem::take(password)),
-                                )));
+                                let _ = reply.send(Some(super::worker::Credentials {
+                                    username: username.trim().to_string(),
+                                    password: Secret::new(std::mem::take(password)),
+                                    save: save.unwrap_or(false),
+                                }));
                                 close = true;
                             } else if answer == Some(1) {
                                 let _ = reply.send(None);
@@ -609,6 +617,17 @@ impl App {
                     vec!["Don't save", "Cancel"],
                 )
             }
+            Confirm::ForgetSecrets => (
+                Tile::Bad,
+                Icon::Key,
+                "Forget saved passwords and codes?".into(),
+                "Every profile asks for its password again, and authenticator codes have to be \
+                     set up again. Profiles and their settings stay."
+                    .into(),
+                "Forget all",
+                Button::Danger,
+                vec!["Cancel"],
+            ),
             Confirm::QuitLockdown => (
                 Tile::Warn,
                 Icon::Lock,
@@ -664,6 +683,7 @@ impl App {
             }
             (Confirm::Discard(leave), 1) => self.do_leave(leave),
             (Confirm::QuitLockdown, 0) => self.quit_all(ctx),
+            (Confirm::ForgetSecrets, 0) => self.forget_all_secrets(),
             _ => {}
         }
     }
@@ -710,5 +730,237 @@ mod tests {
             )
         );
         assert!(certificate_details("fw.example.net:10443", &info, None).contains("\nSHA-256: "));
+    }
+}
+
+/// The authenticator codes dialog: the token's secret (or an `otpauth://` link) and its
+/// settings, with the code it gives now.
+#[derive(Debug)]
+pub(super) struct CodesUi {
+    /// The profile's name, for the title.
+    pub profile: String,
+    pub secret: String,
+    pub token: OtpToken,
+    pub more: bool,
+    /// A secret is saved already (the field may stay empty to keep it).
+    pub has_saved: bool,
+    pub focused: bool,
+}
+
+impl CodesUi {
+    pub fn new(profile: &str, token: Option<OtpToken>, has_saved: bool) -> Self {
+        CodesUi {
+            profile: profile.to_string(),
+            secret: String::new(),
+            more: token.as_ref().is_some_and(|t| *t != OtpToken::default()),
+            token: token.unwrap_or_default(),
+            has_saved,
+            focused: false,
+        }
+    }
+}
+
+/// What the codes dialog decided.
+enum CodesAnswer {
+    Save(OtpToken, Option<Secret>),
+    Remove,
+    Cancel,
+}
+
+fn codes_body(ui: &mut Ui, c: &mut CodesUi, enter: bool) -> Option<CodesAnswer> {
+    let p = widgets::pal(ui);
+    head(
+        ui,
+        Tile::Accent,
+        Icon::Clock,
+        &format!("Authenticator codes for {}", c.profile),
+        "Polytunnel fills in the code when the server asks. Paste the secret your authenticator \
+         app shows, or its otpauth:// link.",
+    );
+    ui.add_space(16.0);
+    // An otpauth:// link fills in everything.
+    if c.secret.trim_start().starts_with("otpauth://")
+        && let Ok((secret, token)) = otp::parse_link(&c.secret)
+    {
+        c.secret = secret.expose().to_string();
+        c.more = token != OtpToken::default();
+        c.token = token;
+    }
+    let empty = c.secret.trim().is_empty();
+    let error = (!empty && otp::decode_secret(&c.secret).is_err()).then_some(otp::BAD_SECRET);
+    let hint = if c.has_saved {
+        "Saved · type to replace"
+    } else {
+        "JBSW Y3DP EHPK 3PXP"
+    };
+    let field = widgets::Field::new("Secret")
+        .hint(hint)
+        .secret()
+        .error(error)
+        .show(ui, &mut c.secret);
+    if !c.focused {
+        field.request_focus();
+        c.focused = true;
+    }
+    let usable = !empty && error.is_none();
+    if usable && let Ok(code) = otp::code_now(&Secret::new(c.secret.clone()), &c.token) {
+        ui.add_space(12.0);
+        let shown = if code.len() > 6 {
+            code.clone()
+        } else {
+            format!("{} {}", &code[..3], &code[3..])
+        };
+        let line = match c.token.kind {
+            OtpKind::Totp => format!(
+                "Code now: {shown} · changes in {} s",
+                otp::seconds_left(&c.token)
+            ),
+            OtpKind::Hotp => format!("Next code: {shown}"),
+        };
+        ui.label(egui::RichText::new(line).size(13.0).color(p.text2));
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(500));
+    }
+    ui.add_space(12.0);
+    if widgets::link(
+        ui,
+        if c.more {
+            "Fewer options"
+        } else {
+            "More options"
+        },
+        true,
+        None,
+    )
+    .clicked()
+    {
+        c.more = !c.more;
+    }
+    if c.more {
+        ui.add_space(8.0);
+        widgets::segmented(
+            ui,
+            &mut c.token.kind,
+            &[
+                (OtpKind::Totp, "Time-based"),
+                (OtpKind::Hotp, "Counter-based"),
+            ],
+        );
+        ui.add_space(8.0);
+        widgets::segmented(
+            ui,
+            &mut c.token.digits,
+            &[(6, "6 digits"), (7, "7"), (8, "8 digits")],
+        );
+        ui.add_space(8.0);
+        widgets::segmented(
+            ui,
+            &mut c.token.algorithm,
+            &[
+                (OtpAlgorithm::Sha1, "SHA-1"),
+                (OtpAlgorithm::Sha256, "SHA-256"),
+                (OtpAlgorithm::Sha512, "SHA-512"),
+            ],
+        );
+        ui.add_space(8.0);
+        match c.token.kind {
+            OtpKind::Totp => {
+                widgets::segmented(
+                    ui,
+                    &mut c.token.period,
+                    &[(30, "Every 30 s"), (60, "Every 60 s")],
+                );
+            }
+            OtpKind::Hotp => {
+                let mut counter = c.token.counter.to_string();
+                widgets::Field::new("Counter")
+                    .help("The number of codes used so far.")
+                    .show(ui, &mut counter);
+                if let Ok(n) = counter.trim().parse() {
+                    c.token.counter = n;
+                } else if counter.trim().is_empty() {
+                    c.token.counter = 0;
+                }
+            }
+        }
+    }
+    let ready = usable || (empty && c.has_saved);
+    let mut answer = None;
+    ui.add_space(24.0);
+    ui.horizontal(|ui| {
+        if c.has_saved && widgets::button(ui, Button::Quiet, "Remove", None, false).clicked() {
+            answer = Some(CodesAnswer::Remove);
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if widgets::button(ui, Button::Secondary, "Cancel", None, false).clicked() {
+                answer = Some(CodesAnswer::Cancel);
+            }
+            ui.add_enabled_ui(ready, |ui| {
+                if widgets::button(ui, Button::Primary, "Save", None, false).clicked() {
+                    answer = Some(CodesAnswer::Save(c.token.clone(), None));
+                }
+            });
+        });
+    });
+    if ready && enter && answer.is_none() {
+        answer = Some(CodesAnswer::Save(c.token.clone(), None));
+    }
+    if let Some(CodesAnswer::Save(token, _)) = answer {
+        let secret = usable
+            .then(|| otp::normalize_secret(&c.secret).ok())
+            .flatten();
+        return Some(CodesAnswer::Save(token, secret));
+    }
+    answer
+}
+
+impl App {
+    /// The authenticator codes dialog over the profile form.
+    pub(super) fn codes_dialog(&mut self, ctx: &egui::Context) {
+        let w = width(ctx);
+        let Some(codes) = &mut self.codes else {
+            return;
+        };
+        let mut answer = None;
+        let modal = egui::Modal::new(egui::Id::unique("codes"))
+            .frame(frame(ctx))
+            .backdrop_color(theme::palette(ctx).scrim)
+            .show(ctx, |ui| {
+                ui.set_width(w);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                // The buttons stay in view; the rest scrolls in a short window.
+                let max = (ctx.content_rect().height() - 140.0).max(200.0);
+                egui::ScrollArea::vertical()
+                    .max_height(max)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        answer = codes_body(ui, codes, enter);
+                    });
+            });
+        if modal.should_close() && answer.is_none() {
+            answer = Some(CodesAnswer::Cancel);
+        }
+        let Some(answer) = answer else {
+            return;
+        };
+        self.codes = None;
+        let Some(editor) = &mut self.editor else {
+            return;
+        };
+        match answer {
+            CodesAnswer::Save(token, secret) => {
+                editor.opts.otp = Some(token);
+                if let Some(secret) = secret {
+                    editor.opts.stage(Item::Otp, Some(secret));
+                }
+            }
+            CodesAnswer::Remove => {
+                editor.opts.otp = None;
+                editor.opts.stage(Item::Otp, None);
+            }
+            CodesAnswer::Cancel => {}
+        }
     }
 }

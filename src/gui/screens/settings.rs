@@ -2,13 +2,18 @@
 //! Notifications, Appearance, Updates, Troubleshooting, About, and Quit.
 
 use eframe::egui::{self, Ui};
+use polytunnel_core::Secret;
 use polytunnel_core::ipc::{KillSwitchMode, KillSwitchSettings};
+use polytunnel_core::options::{ProxyMode, ProxyUrl};
 
 use super::body;
+use crate::connections::ConnectionDefaults;
 use crate::gui::icons::Icon;
+use crate::gui::options_form::{RECONNECT_CHOICES, duration_words};
 use crate::gui::prefs::Appearance;
 use crate::gui::widgets::{self, Kind as Button, Tone};
 use crate::gui::{App, Confirm, Job, Level, Page};
+use crate::keychain::{self, Item};
 use crate::{autostart, connect, uri};
 
 /// The kill switch's state in a word, with its tone.
@@ -37,6 +42,9 @@ enum Do {
     Activity,
     Source,
     Quit,
+    Connections(ConnectionDefaults),
+    ForgetSecrets,
+    ProxyLogin(String, String),
 }
 
 impl App {
@@ -56,6 +64,21 @@ impl App {
         let service = self.status.clone();
         let links = matches!(self.links, uri::Status::Polytunnel(_));
         let links_supported = self.links != uri::Status::Unsupported;
+        let mut conn = self.prefs.connections.clone();
+        let before = conn.clone();
+        let keychain_ok = self.keychain.available().is_ok();
+        let saved_any = keychain_ok && self.anything_saved();
+        let app_proxy_saved =
+            keychain_ok && keychain::load(&*self.keychain, keychain::APP, Item::Proxy).is_some();
+        let mut profile_names: Vec<String> = self.profiles.profiles.keys().cloned().collect();
+        profile_names.sort();
+        let saves_password = |name: &str| {
+            self.profiles
+                .get(name)
+                .is_some_and(|p| p.options().save_password && p.username().is_some())
+        };
+        let start_saves = conn.connect_on_start.as_deref().is_none_or(saves_password);
+        let mut proxy_draft = self.proxy_draft.take().unwrap_or_default();
         body(ui, "settings", |ui| {
             let p = widgets::pal(ui);
             // Protection
@@ -148,6 +171,136 @@ impl App {
                     });
                 }
             }
+            ui.add_space(12.0);
+            widgets::card(ui, false, |ui| {
+                widgets::toggle_row(
+                    ui,
+                    "Only trust known certificates",
+                    Some("Never offers to trust a certificate this computer doesn't"),
+                    true,
+                    &mut conn.strict_certificates,
+                    true,
+                    false,
+                );
+                let desc = if !keychain_ok {
+                    "Nothing can be saved on this computer"
+                } else if saved_any {
+                    "Kept in this computer's keychain"
+                } else {
+                    "Nothing is saved"
+                };
+                widgets::setting_row(ui, "Saved passwords and codes", Some(desc), false, |ui| {
+                    ui.add_enabled_ui(saved_any, |ui| {
+                        if widgets::button(ui, Button::Secondary, "Forget all…", None, true)
+                            .clicked()
+                        {
+                            todo.push(Do::ForgetSecrets);
+                        }
+                    });
+                });
+            });
+            // Network
+            widgets::section(ui, "Network", None);
+            widgets::card(ui, false, |ui| {
+                let modes = [ProxyMode::System, ProxyMode::None, ProxyMode::Manual];
+                let choices: Vec<String> = ["System", "No proxy", "Manual"]
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect();
+                let current = modes.iter().position(|m| *m == conn.proxy).unwrap_or(1);
+                if let Some(i) = widgets::picker_row(
+                    ui,
+                    "Proxy",
+                    Some("Profiles set to Default use this"),
+                    current,
+                    &choices,
+                    true,
+                    true,
+                ) {
+                    conn.proxy = modes[i];
+                }
+                if conn.proxy == ProxyMode::Manual {
+                    egui::Frame::NONE
+                        .inner_margin(egui::Margin {
+                            left: 16,
+                            right: 16,
+                            top: 8,
+                            bottom: 12,
+                        })
+                        .show(ui, |ui| {
+                            let mut url = conn.proxy_url.clone().unwrap_or_default();
+                            let error = (!url.trim().is_empty())
+                                .then(|| ProxyUrl::parse(&url).err())
+                                .flatten();
+                            widgets::Field::new("Proxy address")
+                                .hint("http://proxy.example.com:3128")
+                                .error(error.as_deref())
+                                .show(ui, &mut url);
+                            conn.proxy_url = Some(url.trim().to_string()).filter(|u| !u.is_empty());
+                            ui.add_space(12.0);
+                            let hint = if app_proxy_saved {
+                                "Saved · type to replace"
+                            } else {
+                                "None"
+                            };
+                            widgets::Field::new("Proxy user name")
+                                .hint(hint)
+                                .show(ui, &mut proxy_draft.0);
+                            if !proxy_draft.0.trim().is_empty() {
+                                ui.add_space(12.0);
+                                widgets::Field::new("Proxy password")
+                                    .secret()
+                                    .show(ui, &mut proxy_draft.1);
+                                ui.add_space(12.0);
+                                ui.add_enabled_ui(keychain_ok, |ui| {
+                                    if widgets::button(
+                                        ui,
+                                        Button::Secondary,
+                                        "Save sign-in",
+                                        None,
+                                        true,
+                                    )
+                                    .clicked()
+                                    {
+                                        todo.push(Do::ProxyLogin(
+                                            proxy_draft.0.trim().to_string(),
+                                            std::mem::take(&mut proxy_draft.1),
+                                        ));
+                                        proxy_draft.0.clear();
+                                    }
+                                });
+                            }
+                        });
+                }
+                widgets::toggle_row(
+                    ui,
+                    "Faster mode (UDP)",
+                    Some("Uses UDP when the server offers it"),
+                    true,
+                    &mut conn.udp,
+                    false,
+                    false,
+                );
+                let choices: Vec<String> = RECONNECT_CHOICES
+                    .iter()
+                    .map(|s| duration_words(*s))
+                    .collect();
+                let current = RECONNECT_CHOICES
+                    .iter()
+                    .position(|s| *s == conn.reconnect_for)
+                    .unwrap_or(1);
+                if let Some(i) = widgets::picker_row(
+                    ui,
+                    "Keep reconnecting for",
+                    Some("When the connection drops"),
+                    current,
+                    &choices,
+                    true,
+                    false,
+                ) {
+                    conn.reconnect_for = RECONNECT_CHOICES[i];
+                }
+            });
             // Startup
             if autostart::SUPPORTED {
                 widgets::section(ui, "Startup", None);
@@ -159,10 +312,57 @@ impl App {
                         true,
                         &mut autostart_on,
                         true,
-                        true,
+                        false,
                     ) {
                         todo.push(Do::Autostart(autostart_on));
                     }
+                    let mut choices = vec!["Don't connect".to_string()];
+                    choices.extend(profile_names.iter().cloned());
+                    let current = conn
+                        .connect_on_start
+                        .as_ref()
+                        .and_then(|n| profile_names.iter().position(|p| p == n))
+                        .map_or(0, |i| i + 1);
+                    let desc = if !autostart_on {
+                        "Needs Start in the tray"
+                    } else if !start_saves {
+                        "Asks for its password first"
+                    } else {
+                        "Once Polytunnel has started"
+                    };
+                    if let Some(i) = widgets::picker_row(
+                        ui,
+                        "Then connect to",
+                        Some(desc),
+                        current,
+                        &choices,
+                        autostart_on,
+                        false,
+                    ) {
+                        conn.connect_on_start = (i > 0).then(|| profile_names[i - 1].clone());
+                    }
+                    widgets::toggle_row(
+                        ui,
+                        "Hide the window once connected",
+                        Some("Polytunnel stays in the tray"),
+                        true,
+                        &mut conn.hide_on_connect,
+                        false,
+                        true,
+                    );
+                });
+            } else {
+                widgets::section(ui, "Startup", None);
+                widgets::card(ui, false, |ui| {
+                    widgets::toggle_row(
+                        ui,
+                        "Hide the window once connected",
+                        Some("Polytunnel stays in the tray"),
+                        true,
+                        &mut conn.hide_on_connect,
+                        true,
+                        true,
+                    );
                 });
             }
             // Notifications
@@ -316,6 +516,10 @@ impl App {
                 }
             });
         });
+        self.proxy_draft = Some(proxy_draft).filter(|d| !d.0.is_empty() || !d.1.is_empty());
+        if conn != before {
+            todo.push(Do::Connections(conn));
+        }
         let ctx = ui.ctx().clone();
         for action in todo {
             match action {
@@ -371,6 +575,21 @@ impl App {
                     self.links = uri::status();
                 }
                 Do::Activity => self.go(Page::Activity),
+                Do::Connections(conn) => {
+                    self.prefs.connections = conn;
+                    self.save_prefs();
+                }
+                Do::ForgetSecrets => self.confirm = Some(Confirm::ForgetSecrets),
+                Do::ProxyLogin(user, password) => {
+                    let login = Secret::new(format!("{user}:{password}"));
+                    match keychain::store(&*self.keychain, keychain::APP, Item::Proxy, &login) {
+                        Ok(()) => self.log("Saved the proxy's sign-in."),
+                        Err(e) => self.log_at(
+                            Level::Problem,
+                            format!("Could not save the proxy's sign-in: {e}"),
+                        ),
+                    }
+                }
                 Do::Source => {
                     let _ = crate::browser::open("https://github.com/viru185/Polytunnel");
                 }

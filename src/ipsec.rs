@@ -2,7 +2,9 @@
 //! there is no separate login step here, only the secrets).
 
 use polytunnel_core::Secret;
-use polytunnel_core::ipc::{Connect, IpsecConnect, MAX_CA_PEM, XauthLogin, ike_group_name};
+use polytunnel_core::ipc::{
+    Connect, IpsecConnect, MAX_CA_PEM, TunnelOptions, XauthLogin, ike_group_name,
+};
 use polytunnel_core::profile::{
     FortinetIpsecProfile, IpsecTransport, ServerAuthStyle, parse_ipv4_network, valid_host,
 };
@@ -75,10 +77,31 @@ pub fn server_host(p: &FortinetIpsecProfile) -> Result<String, String> {
 }
 
 /// The service request for an IPsec profile.
+/// The service options an IPsec tunnel uses: its MTU, networks, IPv6 choice and how long
+/// to keep reconnecting (IPsec has no proxy, client certificate or TLS settings here).
+pub fn tunnel_options(
+    o: &polytunnel_core::options::ConnectionOptions,
+    defaults: &crate::connections::ConnectionDefaults,
+) -> Result<TunnelOptions, String> {
+    o.check()?;
+    let reconnect = o.reconnect_for.unwrap_or(defaults.reconnect_for);
+    let options = TunnelOptions {
+        mtu: o.mtu,
+        no_ipv6: o.ipv6 == Some(false),
+        reconnect_for: (reconnect != crate::connections::DEFAULT_RECONNECT).then_some(reconnect),
+        routes: o.routes.clone(),
+        exclude_routes: o.exclude_routes.clone(),
+        ..TunnelOptions::default()
+    };
+    options.validate()?;
+    Ok(options)
+}
+
 pub fn connect_request(
     name: String,
     p: &FortinetIpsecProfile,
     secrets: Secrets,
+    options: TunnelOptions,
 ) -> Result<Connect, String> {
     let server = server_host(p)?;
     let group = p.dh_group.unwrap_or(DEFAULT_DH_GROUP);
@@ -181,6 +204,7 @@ pub fn connect_request(
         remote_id: p.remote_id.clone().filter(|s| !s.trim().is_empty()),
         transport: p.transport.unwrap_or_default(),
         tcp_port: p.tcp_port.unwrap_or(DEFAULT_TCP_PORT),
+        options,
     };
     let connect = Connect::FortinetIpsec(Box::new(request));
     connect.validate()?;
@@ -204,7 +228,8 @@ mod tests {
             server: " VPN.example.net ".into(),
             ..Default::default()
         };
-        let Connect::FortinetIpsec(c) = connect_request("office".into(), &p, secrets()).unwrap()
+        let Connect::FortinetIpsec(c) =
+            connect_request("office".into(), &p, secrets(), TunnelOptions::default()).unwrap()
         else {
             panic!("not IPsec");
         };
@@ -228,7 +253,9 @@ mod tests {
             xauth: Some(false),
             ..Default::default()
         };
-        let Connect::FortinetIpsec(c) = connect_request("x".into(), &p, secrets()).unwrap() else {
+        let Connect::FortinetIpsec(c) =
+            connect_request("x".into(), &p, secrets(), TunnelOptions::default()).unwrap()
+        else {
             panic!("not IPsec");
         };
         assert_eq!(c.ike_proposals, vec!["aes128-sha1-modp1536"; 2]);
@@ -239,7 +266,15 @@ mod tests {
             ike_proposals: Some(vec!["aes128-sha1-modp2048".into()]),
             ..p.clone()
         };
-        assert!(connect_request("x".into(), &wrong_group, secrets()).is_err());
+        assert!(
+            connect_request(
+                "x".into(),
+                &wrong_group,
+                secrets(),
+                TunnelOptions::default()
+            )
+            .is_err()
+        );
         for bad in [
             FortinetIpsecProfile {
                 server: "https://vpn.example.net".into(),
@@ -257,7 +292,7 @@ mod tests {
             },
         ] {
             assert!(
-                connect_request("x".into(), &bad, secrets()).is_err(),
+                connect_request("x".into(), &bad, secrets(), TunnelOptions::default()).is_err(),
                 "{bad:?}"
             );
         }
@@ -269,7 +304,15 @@ mod tests {
             server: "vpn.example.net".into(),
             ..Default::default()
         };
-        assert!(connect_request("x".into(), &xauth_profile, no_login).is_err());
+        assert!(
+            connect_request(
+                "x".into(),
+                &xauth_profile,
+                no_login,
+                TunnelOptions::default()
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -289,7 +332,8 @@ mod tests {
             psk: Secret::new(""),
             xauth: Some(("user".into(), Secret::new("pw"))),
         };
-        let Connect::FortinetIpsec(c) = connect_request("x".into(), &eap_cert, no_key).unwrap()
+        let Connect::FortinetIpsec(c) =
+            connect_request("x".into(), &eap_cert, no_key, TunnelOptions::default()).unwrap()
         else {
             panic!("not IPsec");
         };
@@ -307,11 +351,13 @@ mod tests {
             transport: Some(IpsecTransport::Tcp),
             ..Default::default()
         };
-        assert!(connect_request("x".into(), &v1_tcp, secrets()).is_err());
+        assert!(connect_request("x".into(), &v1_tcp, secrets(), TunnelOptions::default()).is_err());
         let missing_ca = FortinetIpsecProfile {
             ca_file: Some("does-not-exist.pem".into()),
             ..v2_psk
         };
-        assert!(connect_request("x".into(), &missing_ca, secrets()).is_err());
+        assert!(
+            connect_request("x".into(), &missing_ca, secrets(), TunnelOptions::default()).is_err()
+        );
     }
 }
