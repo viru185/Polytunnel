@@ -1,0 +1,21 @@
+[package]
+name = "polytunnel-pulse"
+version = "0.1.1"
+description = "Pulse Connect Secure (Ivanti Connect Secure) for Polytunnel: IF-T/TLS, EAP sign-in and tunnel settings."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[features]
+# A scripted server (`fake`), for tests here and in the service.
+fake-server = []
+
+[dependencies]
+getrandom.workspace = true
+polytunnel-core.workspace = true
+zeroize.workspace = true
+
+[lints]
+workspace = true

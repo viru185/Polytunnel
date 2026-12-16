@@ -244,6 +244,11 @@ fn connect_request(args: &AuthArgs) -> Result<Connect, String> {
             let login = auth::f5_login(&p, auth::profile_name(args), &prepared)?;
             crate::f5::connect_request(profile, &p, login, &prepared)
         }
+        Profile::Pulse(p) => {
+            let prepared = auth::cli_prepare(args, &p.server, &p.options)?;
+            let (login, client) = auth::pulse_login(&p, auth::profile_name(args), &prepared)?;
+            crate::pulse::connect_request(profile, login, &client, &prepared)
+        }
         Profile::FortinetIpsec(p) => {
             let io = |e: std::io::Error| e.to_string();
             let server = ipsec::server_host(&p)?;

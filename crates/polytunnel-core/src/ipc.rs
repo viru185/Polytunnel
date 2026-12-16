@@ -17,7 +17,7 @@ use crate::profile::{
     normalize_server, parse_ipv4_network, valid_host,
 };
 
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 6;
 
 /// Largest frame accepted in either direction (a connect request may carry a CA bundle and
 /// a client certificate).
@@ -91,6 +91,7 @@ pub enum Connect {
     AnyConnect(Box<AnyConnectConnect>),
     FortinetIpsec(Box<IpsecConnect>),
     F5(Box<F5Connect>),
+    Pulse(Box<PulseConnect>),
 }
 
 /// Facts about the client the gateway expects with every request.
@@ -180,6 +181,30 @@ pub struct F5Connect {
     pub resource: Option<String>,
     /// This computer's name, which the tunnel request carries.
     pub computer: String,
+    #[serde(default)]
+    pub options: TunnelOptions,
+}
+
+/// A signed-in Pulse Connect Secure session to bring up.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PulseConnect {
+    pub profile: String,
+    /// `https://host[:port]` of the server that signed in.
+    pub server: String,
+    /// The sign-in URL's path (`/`, or a realm's own sign-in URL).
+    pub path: String,
+    /// The session cookie (`DSID`).
+    pub cookie: Secret,
+    /// The profile's trusted certificate for this server, if it names one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_cert: Option<crate::pin::CertFingerprint>,
+    /// This computer's name (`clientHostName`).
+    pub computer: String,
+    /// The user agent the sign-in used; the tunnel sends the same.
+    pub user_agent: String,
+    /// Use ESP (UDP) when the server offers it, with TLS as the fallback.
+    pub allow_esp: bool,
     #[serde(default)]
     pub options: TunnelOptions,
 }
@@ -646,6 +671,24 @@ impl Connect {
                 check(no_controls(&f5.computer, 256), "computer name")?;
                 f5.options.validate()
             }
+            Connect::Pulse(p) => {
+                check(printable(&p.profile, 128), "profile name")?;
+                check_server(&p.server, "server")?;
+                check(
+                    p.path.starts_with('/') && !p.path.contains(' ') && printable(&p.path, 1024),
+                    "sign-in path",
+                )?;
+                check(
+                    !p.cookie.is_empty() && printable(p.cookie.expose(), 4096),
+                    "cookie",
+                )?;
+                check(printable(&p.computer, 256), "computer name")?;
+                check(
+                    !p.user_agent.is_empty() && printable(&p.user_agent, 256),
+                    "user agent",
+                )?;
+                p.options.validate()
+            }
         }
     }
 
@@ -656,6 +699,7 @@ impl Connect {
             Connect::FortinetIpsec(c) => &c.profile,
             Connect::AnyConnect(c) => &c.profile,
             Connect::F5(c) => &c.profile,
+            Connect::Pulse(c) => &c.profile,
         }
     }
 }
@@ -904,6 +948,39 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<Connect>(&json).unwrap(),
             Connect::F5(Box::new(good))
+        );
+    }
+
+    #[test]
+    fn pulse_requests_are_checked() {
+        let good = PulseConnect {
+            profile: "office".into(),
+            server: "https://vpn.example.com:8443".into(),
+            path: "/staff".into(),
+            cookie: Secret::new("FAKE-dsid-0001"),
+            server_cert: None,
+            computer: "laptop".into(),
+            user_agent: "Pulse-Secure/0.0 (Polytunnel 0.0.0)".into(),
+            allow_esp: true,
+            options: TunnelOptions::default(),
+        };
+        let check = |change: fn(&mut PulseConnect)| {
+            let mut c = good.clone();
+            change(&mut c);
+            Connect::Pulse(Box::new(c)).validate()
+        };
+        assert_eq!(check(|_| {}), Ok(()));
+        assert!(check(|c| c.server = "https://vpn.example.com/staff".into()).is_err());
+        assert!(check(|c| c.path = "staff".into()).is_err());
+        assert!(check(|c| c.path = "/a b".into()).is_err());
+        assert!(check(|c| c.path = "/a\r\nX: 1".into()).is_err());
+        assert!(check(|c| c.cookie = Secret::new("")).is_err());
+        assert!(check(|c| c.user_agent = "bad\r\nX-Injected: 1".into()).is_err());
+        let json = serde_json::to_string(&Connect::Pulse(Box::new(good.clone()))).unwrap();
+        assert!(json.contains("\"protocol\":\"pulse\""), "{json}");
+        assert_eq!(
+            serde_json::from_str::<Connect>(&json).unwrap(),
+            Connect::Pulse(Box::new(good))
         );
     }
 

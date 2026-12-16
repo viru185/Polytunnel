@@ -146,6 +146,7 @@ impl fmt::Display for EspProposal {
                     Integrity::HmacSha256_128 => "sha256",
                     Integrity::HmacSha384_192 => "sha384",
                     Integrity::HmacSha512_256 => "sha512",
+                    Integrity::HmacMd5_96 => "md5",
                     Integrity::None => "none",
                 };
                 write!(f, "aes{}-{integrity}", key_len * 8)
