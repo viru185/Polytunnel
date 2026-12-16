@@ -49,7 +49,11 @@ pub fn trust_certificate(
             p.trusted_certs.insert(gateway.to_string(), fingerprint);
             Ok(())
         }
-        Some(_) => Err(format!("'{name}' is not a Fortinet SSL VPN profile")),
+        Some(Profile::AnyConnect(p)) => {
+            p.trusted_certs.insert(gateway.to_string(), fingerprint);
+            Ok(())
+        }
+        Some(_) => Err(format!("'{name}' does not keep trusted certificates")),
         None => Err(format!("there is no profile '{name}'")),
     }
 }
@@ -97,7 +101,7 @@ pub fn set_otp_counter(name: &str, counter: u64) -> Result<(), String> {
 mod tests {
     use std::path::PathBuf;
 
-    use polytunnel_core::profile::FortinetSslProfile;
+    use polytunnel_core::profile::{AnyConnectProfile, FortinetSslProfile};
 
     use super::*;
 
@@ -142,7 +146,7 @@ mod tests {
         assert!(saved.get("work").is_some(), "other profiles are kept");
         assert!(dir.join("profiles.toml.bak").exists());
 
-        // Only Fortinet SSL VPN profiles take it; the file is then left alone.
+        // Only profiles that keep trusted certificates take it; the file is then left alone.
         let before = fs::read_to_string(&path).unwrap();
         assert!(save_trusted_certificate_in(&path, "work", "a.example.com:443", pin).is_err());
         assert!(save_trusted_certificate_in(&path, "gone", "a.example.com:443", pin).is_err());
@@ -158,6 +162,16 @@ mod tests {
         assert!(matches!(
             profiles.get("lab"),
             Some(Profile::FortinetSsl(p)) if p.trusted_certs.len() == 1
+        ));
+
+        profiles.profiles.insert(
+            "campus".into(),
+            Profile::AnyConnect(AnyConnectProfile::default()),
+        );
+        trust_certificate(&mut profiles, "campus", "vpn.example.edu:443", pin).unwrap();
+        assert!(matches!(
+            profiles.get("campus"),
+            Some(Profile::AnyConnect(p)) if p.trusted_cert("vpn.example.edu:443") == Some(pin)
         ));
     }
 }
