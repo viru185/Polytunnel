@@ -1,18 +1,25 @@
 //! Pieces shared by the tunnel engines: status, timeouts, and bringing the network up.
 
 use std::future::Future;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use polytunnel_core::ipc::Status;
+use polytunnel_core::ipc::{Status, TunnelOptions};
+use polytunnel_core::options::parse_network;
+use polytunnel_core::pin::CertFingerprint;
+use polytunnel_http::Reach;
 use polytunnel_net::TunnelConfig;
 use polytunnel_net::journal::Journal;
 use polytunnel_net::plan::{Context, plan};
+use polytunnel_net::prefix::Prefix;
 use polytunnel_net::system::System;
 use polytunnel_net::tun::{self, SyncDevice, TunOptions};
 
+use tokio::net::TcpStream;
 use tokio::sync::watch;
+use tokio::time::timeout;
 
 use crate::paths;
 
@@ -292,6 +299,148 @@ pub async fn blocking<T: Send + 'static>(
         .map_err(|e| e.to_string())?
 }
 
+/// How long to keep bringing a dropped tunnel back: the profile's choice, else
+/// [`RECONNECT_FOR`].
+pub fn reconnect_for(options: &TunnelOptions) -> Duration {
+    options
+        .reconnect_for
+        .map_or(RECONNECT_FOR, |s| Duration::from_secs(u64::from(s)))
+}
+
+/// What the tunnel's connections go to: the proxy when the profile uses one, else the
+/// server (its fixed address, or DNS). Resolved once, before the tunnel changes DNS; these
+/// addresses keep their routes outside the tunnel and get through the kill switch.
+pub async fn resolve_route(
+    host: &str,
+    port: u16,
+    options: &TunnelOptions,
+) -> Result<Vec<SocketAddr>, String> {
+    if let Some(proxy) = &options.proxy {
+        let proxy = proxy.clone();
+        return timeout(
+            STEP_TIMEOUT,
+            blocking(move || polytunnel_http::proxy::resolve(&proxy).map_err(|e| e.to_string())),
+        )
+        .await
+        .map_err(|_| "resolving the proxy timed out".to_string())?
+        .map_err(|e| format!("cannot resolve the proxy: {e}"));
+    }
+    if let Some(ip) = options.server_ip {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    let addrs: Vec<SocketAddr> = timeout(STEP_TIMEOUT, tokio::net::lookup_host((host, port)))
+        .await
+        .map_err(|_| "resolving the server timed out".to_string())?
+        .map_err(|e| format!("cannot resolve the server: {e}"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err("the server has no address".into());
+    }
+    Ok(addrs)
+}
+
+/// The HTTPS transport settings for `host`: `pin`, the profile's TLS settings, proxy and
+/// user agent, and the addresses [`resolve_route`] found.
+pub fn reach(
+    pin: Option<CertFingerprint>,
+    options: &TunnelOptions,
+    host: &str,
+    addrs: &[SocketAddr],
+) -> Reach {
+    let mut reach = Reach::new(pin, options, host);
+    if options.proxy.is_some() {
+        reach.proxy_addrs = addrs.to_vec();
+    } else {
+        reach.server = Some((host.to_string(), addrs.iter().map(SocketAddr::ip).collect()));
+    }
+    reach
+}
+
+/// A TLS connection to `host:port` (at `addrs`, from [`resolve_route`]), through the
+/// profile's proxy and with its TLS settings. With a pin, nothing is sent before the
+/// certificate is checked.
+pub async fn dial_tls(
+    host: &str,
+    port: u16,
+    addrs: &[SocketAddr],
+    pin: Option<&CertFingerprint>,
+    options: &TunnelOptions,
+) -> Result<tokio_native_tls::TlsStream<TcpStream>, String> {
+    let tcp = match &options.proxy {
+        Some(proxy) => {
+            let target = options
+                .server_ip
+                .map_or_else(|| host.to_string(), |ip| ip.to_string());
+            let (proxy, addrs) = (proxy.clone(), addrs.to_vec());
+            let stream = blocking(move || {
+                let stream =
+                    polytunnel_http::proxy::connect(&proxy, &addrs, &target, port, STEP_TIMEOUT)
+                        .map_err(|e| e.to_string())?;
+                stream.set_nonblocking(true).map_err(|e| e.to_string())?;
+                Ok(stream)
+            })
+            .await?;
+            TcpStream::from_std(stream).map_err(|e| e.to_string())?
+        }
+        None => {
+            let mut last_error = String::from("the server has no address");
+            let mut connected = None;
+            for addr in addrs {
+                match timeout(STEP_TIMEOUT, TcpStream::connect(addr)).await {
+                    Ok(Ok(tcp)) => {
+                        connected = Some(tcp);
+                        break;
+                    }
+                    Ok(Err(e)) => {
+                        last_error = format!("cannot connect to the server ({addr}): {e}")
+                    }
+                    Err(_) => last_error = format!("connecting to the server ({addr}) timed out"),
+                }
+            }
+            connected.ok_or(last_error)?
+        }
+    };
+    let connector = polytunnel_http::tls_connector_with(pin, &options.tls)?;
+    let name = polytunnel_http::tls_name(host, &options.tls);
+    let tls = timeout(
+        STEP_TIMEOUT,
+        tokio_native_tls::TlsConnector::from(connector).connect(name, tcp),
+    )
+    .await
+    .map_err(|_| "the TLS handshake timed out".to_string())?
+    .map_err(|e| format!("TLS: {e}"))?;
+    if let Some(pin) = pin {
+        polytunnel_http::check_pin(tls.get_ref(), pin)?;
+    }
+    Ok(tls)
+}
+
+/// The profile's own choices on top of the server's network settings: its MTU, its
+/// networks instead of the server's, networks kept outside, and no IPv6.
+pub fn apply_options(config: &mut TunnelConfig, options: &TunnelOptions) {
+    let prefixes = |list: &[String]| -> Vec<Prefix> {
+        list.iter()
+            .filter_map(|n| parse_network(n))
+            .filter_map(|(addr, len)| Prefix::new(addr, len))
+            .collect()
+    };
+    if let Some(mtu) = options.mtu {
+        config.mtu = mtu;
+    }
+    if !options.routes.is_empty() {
+        config.routes = prefixes(&options.routes);
+    }
+    config
+        .exclude_routes
+        .extend(prefixes(&options.exclude_routes));
+    if options.no_ipv6 {
+        config.addresses.retain(Prefix::is_ipv4);
+        config.routes.retain(Prefix::is_ipv4);
+        config.exclude_routes.retain(Prefix::is_ipv4);
+        config.dns_servers.retain(IpAddr::is_ipv4);
+    }
+}
+
 /// `https://host[:port]` -> (host for SNI and `Host:`, port).
 pub fn host_port(base: &str) -> (String, u16) {
     let authority = base.trim_start_matches("https://");
@@ -511,6 +660,103 @@ mod tests {
         drop(stop);
         let orphan = until_stopped(&mut stop_rx, std::future::pending::<u8>()).await;
         assert_eq!(orphan, None);
+    }
+
+    #[test]
+    fn the_profiles_choices_change_the_network_plan() {
+        let mut config = TunnelConfig {
+            addresses: vec!["10.1.2.3".parse().unwrap(), "2001:db8::3".parse().unwrap()],
+            mtu: 1400,
+            routes: vec!["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()],
+            exclude_routes: vec![],
+            dns_servers: vec![
+                "10.0.0.53".parse().unwrap(),
+                "2001:db8::53".parse().unwrap(),
+            ],
+            dns_domains: vec![],
+            servers: vec![],
+        };
+        let untouched = config.clone();
+        apply_options(&mut config, &TunnelOptions::default());
+        assert_eq!(config, untouched, "no options: the server's plan as it is");
+        apply_options(
+            &mut config,
+            &TunnelOptions {
+                mtu: Some(1300),
+                no_ipv6: true,
+                routes: vec![
+                    "10.0.0.0/8".into(),
+                    "198.51.100.7".into(),
+                    "2001:db8::/32".into(),
+                ],
+                exclude_routes: vec!["10.9.0.0/16".into()],
+                ..TunnelOptions::default()
+            },
+        );
+        assert_eq!(config.mtu, 1300);
+        assert_eq!(
+            config.routes,
+            vec![
+                "10.0.0.0/8".parse().unwrap(),
+                "198.51.100.7/32".parse().unwrap()
+            ]
+        );
+        assert_eq!(config.exclude_routes, vec!["10.9.0.0/16".parse().unwrap()]);
+        assert_eq!(config.addresses, vec!["10.1.2.3".parse().unwrap()]);
+        assert_eq!(
+            config.dns_servers,
+            vec!["10.0.0.53".parse::<IpAddr>().unwrap()]
+        );
+        assert_eq!(reconnect_for(&TunnelOptions::default()), RECONNECT_FOR);
+        assert_eq!(
+            reconnect_for(&TunnelOptions {
+                reconnect_for: Some(900),
+                ..TunnelOptions::default()
+            }),
+            Duration::from_secs(900)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_fixed_address_or_the_proxy_is_what_the_tunnel_reaches() {
+        let fixed = TunnelOptions {
+            server_ip: Some("192.0.2.10".parse().unwrap()),
+            ..TunnelOptions::default()
+        };
+        // `.test` names never resolve: the fixed address is used without asking DNS.
+        assert_eq!(
+            resolve_route("vpn.example.test", 443, &fixed)
+                .await
+                .unwrap(),
+            vec!["192.0.2.10:443".parse().unwrap()]
+        );
+        let proxied = TunnelOptions {
+            proxy: Some(polytunnel_core::ipc::ProxyServer {
+                kind: polytunnel_core::options::ProxyKind::Http,
+                host: "127.0.0.1".into(),
+                port: 3128,
+                login: None,
+            }),
+            ..fixed
+        };
+        assert_eq!(
+            resolve_route("vpn.example.test", 443, &proxied)
+                .await
+                .unwrap(),
+            vec!["127.0.0.1:3128".parse().unwrap()]
+        );
+        let reach = reach(
+            None,
+            &proxied,
+            "vpn.example.test",
+            &["127.0.0.1:3128".parse().unwrap()],
+        );
+        assert_eq!(reach.proxy_addrs.len(), 1);
+        assert!(
+            resolve_route("vpn.example.test", 443, &TunnelOptions::default())
+                .await
+                .is_err()
+        );
     }
 
     #[test]

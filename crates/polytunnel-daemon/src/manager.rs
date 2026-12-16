@@ -168,7 +168,7 @@ impl Manager {
             Connect::FortinetSsl(forti) => {
                 info!("connect request for profile '{profile}' (Fortinet SSL VPN)");
                 self.runtime
-                    .spawn(crate::forti::run(forti, run_status, stop_rx))
+                    .spawn(crate::forti::run(*forti, run_status, stop_rx))
             }
             Connect::FortinetIpsec(c) => {
                 info!("connect request for profile '{profile}' (Fortinet IPsec)");

@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use polytunnel_core::Secret;
 use polytunnel_core::http::{CookieJar, Transport};
-use polytunnel_core::ipc::FortiConnect;
+use polytunnel_core::ipc::{FortiConnect, TunnelOptions};
 use polytunnel_core::pin::CertFingerprint;
 use polytunnel_forti::ppp::{Event, IpConfig, Ppp};
 use polytunnel_forti::tunnel::{self, TunnelSettings, frame};
@@ -25,9 +25,9 @@ use tokio::sync::watch;
 use tokio::time::timeout;
 
 use crate::common::{
-    Ended, RECONNECT_FOR, STEP_TIMEOUT, StatusCell, blocking, bring_up, conclude, connected_status,
-    failed, host_port, now_unix, reconnect_delay, reconnecting_status, set, tunnel_ended,
-    until_stopped,
+    Ended, STEP_TIMEOUT, StatusCell, apply_options, blocking, bring_up, conclude, connected_status,
+    dial_tls, failed, host_port, now_unix, reach, reconnect_delay, reconnect_for,
+    reconnecting_status, resolve_route, set, tunnel_ended, until_stopped,
 };
 use crate::packets::{Channels, Pump};
 use crate::{info, paths, warn};
@@ -73,9 +73,10 @@ pub async fn run(c: FortiConnect, status: StatusCell, mut stop: watch::Receiver<
     if let Err(e) = journal.rollback(system.as_mut()) {
         warn!("could not undo every network change: {e}");
     }
-    let (server, pin) = (c.server.clone(), c.server_cert);
+    let (server, host) = (c.server.clone(), host_port(&c.server).0);
+    let logout_reach = polytunnel_http::Reach::new(c.server_cert, &c.options, &host);
     let logout = blocking(move || {
-        crate::trace::transport(pin)
+        crate::trace::transport_reach(&logout_reach)
             .send(&tunnel::logout_request(&server, &cookies))
             .map(|_| ())
             .map_err(|e| e.to_string())
@@ -121,10 +122,14 @@ async fn connect_and_run(
     system: &mut dyn System,
 ) -> Result<(), String> {
     info!("connecting to {}", c.server);
+    // The server (or the profile's proxy) is resolved once, before the tunnel changes DNS.
+    let (host, port) = host_port(&c.server);
+    let addrs: Vec<SocketAddr> = resolve_route(&host, port, &c.options).await?;
     let settings = {
-        let (server, sent, pin) = (c.server.clone(), cookies.clone(), c.server_cert);
+        let (server, sent) = (c.server.clone(), cookies.clone());
+        let via = reach(c.server_cert, &c.options, &host, &addrs);
         let step = blocking(move || {
-            let response = crate::trace::transport(pin)
+            let response = crate::trace::transport_reach(&via)
                 .send(&tunnel::config_request(&server, &sent))
                 .map_err(|e| e.to_string())?;
             // The server may renew the session cookie here (openconnect keeps the new one).
@@ -141,21 +146,10 @@ async fn connect_and_run(
         settings
     };
 
-    let (host, port) = host_port(&c.server);
-    let addrs: Vec<SocketAddr> =
-        timeout(STEP_TIMEOUT, tokio::net::lookup_host((host.clone(), port)))
-            .await
-            .map_err(|_| "resolving the server timed out".to_string())?
-            .map_err(|e| format!("cannot resolve the server: {e}"))?
-            .collect();
-    if addrs.is_empty() {
-        return Err("the server has no address".into());
-    }
-
     let pin = c.server_cert.as_ref();
     let started = until_stopped(
         stop,
-        start_ppp(&host, port, &addrs, cookies, pin, &settings),
+        start_ppp(&host, port, &addrs, cookies, pin, &c.options, &settings),
     )
     .await;
     let PppLink {
@@ -170,7 +164,8 @@ async fn connect_and_run(
     };
     info!("PPP is up with address {}", ip.address);
 
-    let config = tunnel_config(&settings, &ip, addrs.iter().map(SocketAddr::ip).collect());
+    let mut config = tunnel_config(&settings, &ip, addrs.iter().map(SocketAddr::ip).collect());
+    apply_options(&mut config, &c.options);
     let device = bring_up(&c.profile, &config, journal, system, status)?;
     let (pump, mut channels) =
         Pump::start(device.clone(), config.mtu).map_err(|e| e.to_string())?;
@@ -190,7 +185,9 @@ async fn connect_and_run(
 
     // A dropped tunnel is opened again with the same session (the network stays set up, and
     // the kill switch keeps blocking meanwhile), with growing pauses, for up to
-    // RECONNECT_FOR. The server must give the same address again.
+    // as long as the profile says (5 minutes by default). The server must give the same
+    // address again.
+    let keep_trying = reconnect_for(&c.options);
     let result = 'connection: loop {
         let ended = ppp_loop(&mut ppp, reader, &mut writer, decoder, &mut channels, stop).await;
         let reason = match ended {
@@ -204,7 +201,7 @@ async fn connect_and_run(
         let since = Instant::now();
         let mut attempt = 0u32;
         loop {
-            if since.elapsed() > RECONNECT_FOR {
+            if since.elapsed() > keep_trying {
                 break 'connection Err(format!(
                     "the tunnel was lost ({reason}) and could not be brought back"
                 ));
@@ -222,7 +219,7 @@ async fn connect_and_run(
             }
             let again = until_stopped(
                 stop,
-                start_ppp(&host, port, &addrs, cookies, pin, &settings),
+                start_ppp(&host, port, &addrs, cookies, pin, &c.options, &settings),
             )
             .await;
             match again {
@@ -269,9 +266,10 @@ async fn start_ppp(
     addrs: &[SocketAddr],
     cookies: &Secret,
     pin: Option<&CertFingerprint>,
+    options: &TunnelOptions,
     settings: &TunnelSettings,
 ) -> Result<PppLink, String> {
-    let stream = open_tunnel(host, port, addrs, cookies, pin).await?;
+    let stream = open_tunnel(host, port, addrs, cookies, pin, options).await?;
     let (mut reader, mut writer) = tokio::io::split(stream);
     let mut decoder = frame::Decoder::default();
     let magic = {
@@ -282,7 +280,7 @@ async fn start_ppp(
     };
     let mut ppp = Ppp::new(
         magic,
-        MRU,
+        options.mtu.unwrap_or(MRU),
         settings.address,
         settings.dns_servers.is_empty(),
     );
@@ -303,32 +301,10 @@ async fn open_tunnel(
     addrs: &[SocketAddr],
     cookies: &Secret,
     pin: Option<&CertFingerprint>,
+    options: &TunnelOptions,
 ) -> Result<tokio_native_tls::TlsStream<TcpStream>, String> {
-    let mut last_error = String::from("the server has no address");
-    let mut connected = None;
-    for addr in addrs {
-        match timeout(STEP_TIMEOUT, TcpStream::connect(addr)).await {
-            Ok(Ok(tcp)) => {
-                connected = Some(tcp);
-                break;
-            }
-            Ok(Err(e)) => last_error = format!("cannot connect to the server ({addr}): {e}"),
-            Err(_) => last_error = format!("connecting to the server ({addr}) timed out"),
-        }
-    }
-    let tcp = connected.ok_or(last_error)?;
-    let connector = polytunnel_http::tls_connector(pin)?;
-    let mut tls = timeout(
-        STEP_TIMEOUT,
-        tokio_native_tls::TlsConnector::from(connector).connect(host, tcp),
-    )
-    .await
-    .map_err(|_| "the TLS handshake timed out".to_string())?
-    .map_err(|e| format!("TLS: {e}"))?;
     // With a pinned certificate, nothing is sent before it is checked.
-    if let Some(pin) = pin {
-        polytunnel_http::check_pin(tls.get_ref(), pin)?;
-    }
+    let mut tls = dial_tls(host, port, addrs, pin, options).await?;
     // IPv6 literals keep their brackets in the Host header.
     let host = if host.contains(':') {
         format!("[{host}]")

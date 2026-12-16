@@ -2,6 +2,7 @@
 //! trust store. Shared by the app (logins) and the daemon (tunnel setup, HIP, logout).
 
 mod pinned;
+pub mod proxy;
 pub mod trace;
 pub mod x509;
 
@@ -10,16 +11,21 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use polytunnel_core::http::{HttpError, Method, Request, Response, Transport};
+use polytunnel_core::ipc::{ProxyServer, TlsSettings, TunnelOptions};
 use polytunnel_core::pin::CertFingerprint;
 use ureq::Agent;
 use ureq::config::Config;
 use ureq::http::Uri;
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
-use ureq::unversioned::transport::{Connector, DefaultConnector, NextTimeout, TcpConnector};
+use ureq::unversioned::transport::{
+    Buffers, ConnectionDetails, Connector, DefaultConnector, LazyBuffers, NextTimeout,
+    TcpConnector, Transport as UreqTransportTrait,
+};
 
 pub use pinned::{
-    check_pin, fingerprint, server_certificate, tls_connector, untrusted_certificate_info,
+    check_pin, client_identity, fingerprint, pem_certificates, server_certificate, tls_connector,
+    tls_connector_with, tls_name, untrusted_certificate_info,
 };
 pub use x509::CertInfo;
 
@@ -28,6 +34,37 @@ const MAX_BODY: u64 = 4 * 1024 * 1024;
 
 pub struct UreqTransport {
     agent: Agent,
+    /// Replaces the protocol's `User-Agent`.
+    user_agent: Option<String>,
+}
+
+/// How to reach one VPN server, beyond plain HTTPS checked by the system.
+#[derive(Debug, Clone, Default)]
+pub struct Reach {
+    /// Accept exactly this certificate.
+    pub pin: Option<CertFingerprint>,
+    pub tls: TlsSettings,
+    pub proxy: Option<ProxyServer>,
+    /// The proxy's addresses, when already looked up.
+    pub proxy_addrs: Vec<SocketAddr>,
+    /// A host name and the addresses to use for it instead of asking DNS.
+    pub server: Option<(String, Vec<IpAddr>)>,
+    pub user_agent: Option<String>,
+}
+
+impl Reach {
+    /// The pin and the service request's options. `host` is the server the options' fixed
+    /// address stands for.
+    pub fn new(pin: Option<CertFingerprint>, options: &TunnelOptions, host: &str) -> Reach {
+        Reach {
+            pin,
+            tls: options.tls.clone(),
+            proxy: options.proxy.clone(),
+            proxy_addrs: Vec::new(),
+            server: options.server_ip.map(|ip| (host.to_string(), vec![ip])),
+            user_agent: options.user_agent.clone(),
+        }
+    }
 }
 
 impl UreqTransport {
@@ -46,25 +83,145 @@ impl UreqTransport {
     /// service resolves the VPN server once, before a tunnel points DNS at servers that may
     /// only be reachable through it, and keeps talking to that same server.
     pub fn configured(pin: Option<CertFingerprint>, server: Option<(String, Vec<IpAddr>)>) -> Self {
+        Self::reach(&Reach {
+            pin,
+            server,
+            ..Reach::default()
+        })
+    }
+
+    /// HTTPS as `reach` says: through its proxy, with its pin and TLS settings.
+    pub fn reach(reach: &Reach) -> Self {
+        let fixed = reach.server.clone().filter(|(_, addrs)| !addrs.is_empty());
         let resolver = FixedResolver {
-            fixed: server.filter(|(_, addrs)| !addrs.is_empty()),
+            fixed: fixed.clone(),
+            // The proxy looks the server up (on networks where only it can).
+            proxied: reach.proxy.is_some(),
             system: DefaultResolver::default(),
         };
-        let agent = match pin {
-            Some(pin) => Agent::with_parts(
+        let custom_tls = reach.pin.is_some() || !reach.tls.is_plain();
+        let tls = || pinned::CustomTls {
+            pin: reach.pin,
+            tls: reach.tls.clone(),
+        };
+        let agent = match &reach.proxy {
+            Some(proxy) => Agent::with_parts(
                 config(),
-                TcpConnector::default().chain(pinned::PinnedTls { pin }),
+                ProxyTcp {
+                    proxy: proxy.clone(),
+                    addrs: reach.proxy_addrs.clone(),
+                    fixed,
+                }
+                .chain(tls()),
                 resolver,
             ),
+            None if custom_tls => {
+                Agent::with_parts(config(), TcpConnector::default().chain(tls()), resolver)
+            }
             None => Agent::with_parts(config(), DefaultConnector::new(), resolver),
         };
-        UreqTransport { agent }
+        UreqTransport {
+            agent,
+            user_agent: reach.user_agent.clone(),
+        }
     }
 }
 
-/// Answers one host name with fixed addresses and asks the system for any other.
+/// The TCP step of a ureq connector chain through a proxy ([`proxy::connect`]).
+#[derive(Debug)]
+struct ProxyTcp {
+    proxy: ProxyServer,
+    addrs: Vec<SocketAddr>,
+    /// The server's fixed address: the proxy is asked for it instead of the name.
+    fixed: Option<(String, Vec<IpAddr>)>,
+}
+
+impl Connector<()> for ProxyTcp {
+    type Out = ProxiedTcp;
+
+    fn connect(
+        &self,
+        details: &ConnectionDetails,
+        _chained: Option<()>,
+    ) -> Result<Option<Self::Out>, ureq::Error> {
+        let host = details
+            .uri
+            .host()
+            .unwrap_or_default()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_string();
+        let port = details.uri.port_u16().unwrap_or(443);
+        let target = match &self.fixed {
+            Some((name, addrs)) if name.eq_ignore_ascii_case(&host) && !addrs.is_empty() => {
+                addrs[0].to_string()
+            }
+            _ => host,
+        };
+        let stream = proxy::connect(
+            &self.proxy,
+            &self.addrs,
+            &target,
+            port,
+            Duration::from_secs(15),
+        )
+        .map_err(ureq::Error::Io)?;
+        let config = &details.config;
+        let buffers = LazyBuffers::new(config.input_buffer_size(), config.output_buffer_size());
+        Ok(Some(ProxiedTcp { stream, buffers }))
+    }
+}
+
+/// A TCP connection through a proxy, for ureq.
+#[derive(Debug)]
+struct ProxiedTcp {
+    stream: std::net::TcpStream,
+    buffers: LazyBuffers,
+}
+
+impl UreqTransportTrait for ProxiedTcp {
+    fn buffers(&mut self) -> &mut dyn Buffers {
+        &mut self.buffers
+    }
+
+    fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
+        use std::io::Write;
+        self.stream
+            .set_write_timeout(timeout.not_zero().map(|t| *t))?;
+        let output = &self.buffers.output()[..amount];
+        self.stream.write_all(output)?;
+        Ok(())
+    }
+
+    fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
+        use std::io::Read;
+        self.stream
+            .set_read_timeout(timeout.not_zero().map(|t| *t))?;
+        let input = self.buffers.input_append_buf();
+        let amount = self.stream.read(input)?;
+        self.buffers.input_appended(amount);
+        Ok(amount > 0)
+    }
+
+    fn is_open(&mut self) -> bool {
+        // Open while nothing (not even the end) is waiting to be read.
+        if self.stream.set_nonblocking(true).is_err() {
+            return false;
+        }
+        let mut byte = [0u8; 1];
+        let open = matches!(
+            self.stream.peek(&mut byte),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
+        );
+        open && self.stream.set_nonblocking(false).is_ok()
+    }
+}
+
+/// Answers one host name with fixed addresses and asks the system for any other; through a
+/// proxy, asks nobody (the proxy connects by name).
 struct FixedResolver {
     fixed: Option<(String, Vec<IpAddr>)>,
+    proxied: bool,
     system: DefaultResolver,
 }
 
@@ -83,6 +240,12 @@ impl Resolver for FixedResolver {
         config: &Config,
         timeout: NextTimeout,
     ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+        if self.proxied {
+            let mut out = self.empty();
+            let port = uri.port_u16().unwrap_or(443);
+            out.push(SocketAddr::new(IpAddr::from([0, 0, 0, 0]), port));
+            return Ok(out);
+        }
         if let Some((host, addrs)) = &self.fixed {
             let asked = uri
                 .host()
@@ -136,17 +299,18 @@ impl Transport for UreqTransport {
             )));
         }
         let error = |e: ureq::Error| HttpError(e.to_string());
+        let headers = headers_with_agent(&request.headers, self.user_agent.as_deref());
         let result = match request.method {
             Method::Get => {
                 let mut builder = self.agent.get(&request.url);
-                for (name, value) in &request.headers {
+                for (name, value) in &headers {
                     builder = builder.header(name.as_str(), value.as_str());
                 }
                 builder.call()
             }
             Method::Post => {
                 let mut builder = self.agent.post(&request.url);
-                for (name, value) in &request.headers {
+                for (name, value) in &headers {
                     builder = builder.header(name.as_str(), value.as_str());
                 }
                 builder.send(request.body.as_deref().unwrap_or_default())
@@ -178,6 +342,19 @@ impl Transport for UreqTransport {
             body,
         })
     }
+}
+
+/// `headers` with `User-Agent` replaced by (or set to) `agent`, when there is one.
+fn headers_with_agent(headers: &[(String, String)], agent: Option<&str>) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = headers
+        .iter()
+        .filter(|(name, _)| agent.is_none() || !name.eq_ignore_ascii_case("user-agent"))
+        .cloned()
+        .collect();
+    if let Some(agent) = agent {
+        out.push(("User-Agent".into(), agent.to_string()));
+    }
+    out
 }
 
 /// The host of an `https://host[:port]/...` URL, lower-cased.
@@ -236,6 +413,22 @@ pub fn download(url: &str, allowed_hosts: &[&str], max: u64) -> Result<Vec<u8>, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_user_agent_replaces_the_protocols_own() {
+        let headers = vec![
+            ("user-agent".to_string(), "PAN GlobalProtect".to_string()),
+            ("Accept".to_string(), "*/*".to_string()),
+        ];
+        assert_eq!(headers_with_agent(&headers, None), headers);
+        assert_eq!(
+            headers_with_agent(&headers, Some("Mozilla/5.0")),
+            [
+                ("Accept".to_string(), "*/*".to_string()),
+                ("User-Agent".to_string(), "Mozilla/5.0".to_string())
+            ]
+        );
+    }
 
     #[test]
     fn hosts_of_https_addresses() {

@@ -5,11 +5,20 @@
 use eframe::egui::{self, Align2, Sense, Ui, pos2};
 
 use super::body;
+use super::connection::{self, FormEnv};
 use super::profiles::menu_item;
 use crate::gui::icons::Icon;
 use crate::gui::integrations::{self, Field, FieldId, SectionKind};
 use crate::gui::widgets::{self, Banner, Kind as Button, Lead};
 use crate::gui::{App, Confirm, Editor, Kind, Leave, theme};
+
+/// What the form's fields need besides the profile, and what they ask the window to do.
+struct Fx<'a> {
+    env: &'a FormEnv,
+    /// The authenticator codes dialog is to open.
+    open_codes: bool,
+    pin_draft: &'a mut Option<(String, String)>,
+}
 
 /// The editable gateway list: edit, move up or down, remove, add.
 fn gateway_list(ui: &mut Ui, server: &mut String, backups: &mut Vec<String>, hint: &str) {
@@ -167,6 +176,17 @@ impl App {
             return;
         }
         let active = crate::gui::active_profile(&self.status).map(str::to_string);
+        let env = FormEnv {
+            keychain_name: self.keychain.name(),
+            keychain_error: self.keychain.available().err(),
+            defaults: self.prefs.connections.clone(),
+        };
+        let mut pin_draft = self.pin_draft.take();
+        let mut fx = Fx {
+            env: &env,
+            open_codes: false,
+            pin_draft: &mut pin_draft,
+        };
         let Some(editor) = &mut self.editor else {
             return;
         };
@@ -202,13 +222,13 @@ impl App {
                             section.summary,
                             true,
                         ) {
-                            advanced_fields(ui, editor, &fields);
+                            advanced_fields(ui, editor, &fields, &mut fx);
                         }
                     });
                     continue;
                 }
                 widgets::section(ui, section.kind.title(), None);
-                section_fields(ui, editor, &fields);
+                section_fields(ui, editor, &fields, &mut fx);
             }
             if let Some(e) = editor.error.clone() {
                 ui.add_space(16.0);
@@ -222,6 +242,27 @@ impl App {
                 );
             }
         });
+        let open_codes = fx.open_codes;
+        self.pin_draft = pin_draft;
+        if open_codes && let Some(editor) = &self.editor {
+            let name = editor.name.trim();
+            let shown = if name.is_empty() {
+                "this profile"
+            } else {
+                name
+            };
+            let has_saved = editor
+                .opts
+                .pending
+                .iter()
+                .find(|p| p.item == crate::keychain::Item::Otp)
+                .map_or(editor.opts.saved.otp, |p| p.value.is_some());
+            self.codes = Some(crate::gui::dialogs::CodesUi::new(
+                shown,
+                editor.opts.otp.clone(),
+                has_saved,
+            ));
+        }
     }
 
     /// The form's sticky bar: Save (Save and connect for a new profile) and Cancel or Back.
@@ -267,12 +308,24 @@ fn shown(editor: &Editor, id: FieldId) -> bool {
         FieldId::TrustedCertificates => {
             editor.forti_base.server_cert.is_some() || !editor.forti_base.trusted_certs.is_empty()
         }
+        FieldId::ClientCert | FieldId::CaCert | FieldId::Identity => {
+            connection::shows_tls(editor.kind)
+        }
+        FieldId::AddPin => editor.kind == Kind::FortinetSsl,
         _ => true,
     }
 }
 
+/// Fields shown on their own, outside a run of fields in one card.
+fn standalone(id: FieldId) -> bool {
+    matches!(
+        id,
+        FieldId::GatewayList | FieldId::TrustedCertificates | FieldId::CaCert | FieldId::AddPin
+    )
+}
+
 /// The fields of one section, each in its own card part.
-fn section_fields(ui: &mut Ui, editor: &mut Editor, fields: &[&Field]) {
+fn section_fields(ui: &mut Ui, editor: &mut Editor, fields: &[&Field], fx: &mut Fx) {
     // Fields that are rows (not text boxes) go in a plain card; text fields in a padded one.
     let rows = |id: FieldId| {
         matches!(
@@ -281,6 +334,9 @@ fn section_fields(ui: &mut Ui, editor: &mut Editor, fields: &[&Field]) {
                 | FieldId::SignInMode
                 | FieldId::AskedWhenConnecting
                 | FieldId::TrustedCertificates
+                | FieldId::SavePassword
+                | FieldId::Codes
+                | FieldId::ClientCert
         )
     };
     let mut i = 0;
@@ -309,22 +365,26 @@ fn section_fields(ui: &mut Ui, editor: &mut Editor, fields: &[&Field]) {
                 );
                 i += 1;
             }
+            FieldId::AddPin => {
+                connection::add_pin(ui, editor, fx.pin_draft);
+                ui.add_space(8.0);
+                i += 1;
+            }
+            FieldId::CaCert => {
+                connection::ca_rows(ui, editor);
+                i += 1;
+            }
             _ => {
                 // A run of fields in one card.
                 let start = i;
-                while i < fields.len()
-                    && !matches!(
-                        fields[i].id,
-                        FieldId::GatewayList | FieldId::TrustedCertificates
-                    )
-                {
+                while i < fields.len() && !standalone(fields[i].id) {
                     i += 1;
                 }
                 let group = &fields[start..i];
                 let padded = group.iter().all(|f| !rows(f.id));
                 widgets::card(ui, padded, |ui| {
                     for (k, f) in group.iter().enumerate() {
-                        field_ui(ui, editor, f, k == 0, k + 1 == group.len(), padded);
+                        field_ui(ui, editor, f, k == 0, k + 1 == group.len(), padded, fx);
                     }
                 });
             }
@@ -340,6 +400,7 @@ fn field_ui(
     first: bool,
     last: bool,
     padded: bool,
+    fx: &mut Fx,
 ) {
     let p = widgets::pal(ui);
     if padded && !first {
@@ -433,18 +494,29 @@ fn field_ui(
                 |_| {},
             );
         }
+        FieldId::SavePassword => connection::save_password_row(ui, editor, fx.env, first),
+        FieldId::Codes => {
+            if connection::codes_row(ui, editor, fx.env, first) {
+                fx.open_codes = true;
+            }
+        }
+        FieldId::ClientCert => connection::client_cert_rows(ui, editor, fx.env, first),
+        FieldId::Network => connection::network_rows(ui, editor, fx.env),
+        FieldId::Identity => connection::identity_rows(ui, editor),
         FieldId::Pfs
         | FieldId::DhGroup
         | FieldId::Tcp
         | FieldId::GatewayList
-        | FieldId::TrustedCertificates => {
-            let _ = p;
+        | FieldId::TrustedCertificates
+        | FieldId::CaCert
+        | FieldId::AddPin => {
+            let _ = (p, last);
         }
     }
 }
 
 /// The Advanced fold's fields (inside its card).
-fn advanced_fields(ui: &mut Ui, editor: &mut Editor, fields: &[&Field]) {
+fn advanced_fields(ui: &mut Ui, editor: &mut Editor, fields: &[&Field], fx: &mut Fx) {
     for field in fields {
         match field.id {
             FieldId::Pfs => {
@@ -493,9 +565,9 @@ fn advanced_fields(ui: &mut Ui, editor: &mut Editor, fields: &[&Field]) {
                 );
             }
             FieldId::Realm | FieldId::LocalId => {
-                field_ui(ui, editor, field, false, false, false);
+                field_ui(ui, editor, field, false, false, false, fx);
             }
-            _ => field_ui(ui, editor, field, false, false, false),
+            _ => field_ui(ui, editor, field, false, false, false, fx),
         }
     }
 }

@@ -77,6 +77,22 @@ fn save_trusted_certificate_in(
     write_with_backup(path, &profiles.to_toml())
 }
 
+/// Moves profile `name`'s counter-based authenticator token on to `counter` (after a code
+/// was used), in the profiles file.
+pub fn set_otp_counter(name: &str, counter: u64) -> Result<(), String> {
+    let path = paths::profiles_file().ok_or("no configuration directory")?;
+    let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut profiles = Profiles::parse(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    let profile = profiles
+        .profiles
+        .get_mut(name)
+        .ok_or_else(|| format!("there is no profile named '{name}'"))?;
+    if let Some(token) = &mut profile.options_mut().otp {
+        token.counter = counter;
+    }
+    write_with_backup(&path, &profiles.to_toml())
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;

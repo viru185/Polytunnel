@@ -7,6 +7,7 @@ mod frames;
 mod icons;
 mod integrations;
 mod notify;
+mod options_form;
 mod prefs;
 mod screens;
 mod theme;
@@ -32,8 +33,10 @@ use polytunnel_http::CertInfo;
 
 use crate::auth::Trust;
 use crate::instance::{self, Instance, Message, Role};
+use crate::keychain::{self, Keychain};
 use crate::profiles_file::{save_profiles, trust_certificate};
 use crate::{autostart, connect, forticlient, gateways, paths, uri};
+use options_form::{OptionsForm, Saved};
 
 const TITLE: &str = "Polytunnel";
 const LOG_LINES: usize = 500;
@@ -189,6 +192,8 @@ struct Editor {
     gp_base: GlobalProtectProfile,
     forti_base: FortinetSslProfile,
     ipsec_base: FortinetIpsecProfile,
+    /// The connection settings (saved password, codes, certificates, network).
+    opts: OptionsForm,
     error: Option<String>,
 }
 
@@ -218,11 +223,18 @@ impl Editor {
             gp_base: GlobalProtectProfile::default(),
             forti_base: FortinetSslProfile::default(),
             ipsec_base: FortinetIpsecProfile::default(),
+            opts: OptionsForm::default(),
             error: None,
         }
     }
 
     fn from_profile(name: &str, profile: &Profile) -> Self {
+        let mut editor = Self::from_profile_fields(name, profile);
+        editor.opts = OptionsForm::from_options(profile.options(), Saved::default());
+        editor
+    }
+
+    fn from_profile_fields(name: &str, profile: &Profile) -> Self {
         let text = |v: &Option<String>| v.clone().unwrap_or_default();
         match profile {
             Profile::GlobalProtect(p) => Editor {
@@ -316,8 +328,10 @@ impl Editor {
             backups.push(gateway.to_string());
         }
         let opt = |s: &str| Some(s.trim().to_string()).filter(|s| !s.is_empty());
+        let options = self.opts.to_options(self.kind)?;
         let profile = match self.kind {
             Kind::GlobalProtect => Profile::GlobalProtect(GlobalProtectProfile {
+                options,
                 portal: self.server.trim().to_string(),
                 username: opt(&self.username),
                 gateway: opt(&self.gateway),
@@ -328,6 +342,7 @@ impl Editor {
                 ..self.gp_base.clone()
             }),
             Kind::FortinetSsl => Profile::FortinetSsl(FortinetSslProfile {
+                options,
                 server: self.server.trim().to_string(),
                 backup_servers: backups,
                 username: opt(&self.username),
@@ -351,6 +366,7 @@ impl Editor {
                     .ok_or("Use DH group 2, 5, 14, 15, 16, 19 or 20.")?;
                 let base = &self.ipsec_base;
                 Profile::FortinetIpsec(FortinetIpsecProfile {
+                    options,
                     server: self.server.trim().to_string(),
                     backup_servers: backups,
                     username: opt(&self.username),
@@ -387,7 +403,9 @@ enum PromptUi {
         password_label: String,
         username: String,
         password: String,
-        reply: Sender<Option<(String, Secret)>>,
+        /// The "Save password" box (`None`: none).
+        save: Option<bool>,
+        reply: Sender<Option<worker::Credentials>>,
         focused: bool,
     },
     Code {
@@ -416,6 +434,13 @@ enum PromptUi {
         reply: Sender<Trust>,
         focused: bool,
     },
+}
+
+/// A profile change a sign-in asks for.
+enum ProfileChange {
+    /// (profile, username to keep, save)
+    SavePassword(String, Option<String>, bool),
+    OtpCounter(String, u64),
 }
 
 struct BrowserUi {
@@ -460,6 +485,8 @@ enum Confirm {
     Discard(Leave),
     /// Quit while lockdown keeps the internet off.
     QuitLockdown,
+    /// Remove every saved password and code from the keychain.
+    ForgetSecrets,
 }
 
 enum Leave {
@@ -622,6 +649,14 @@ struct App {
     /// A newer release the service can install.
     update: Option<String>,
     was_focused: bool,
+    /// Where saved passwords and codes are kept (in memory for made-up screenshots).
+    keychain: Box<dyn Keychain>,
+    /// The authenticator codes dialog over the profile form.
+    codes: Option<dialogs::CodesUi>,
+    /// The profile form's "Add a fingerprint" fields while open.
+    pin_draft: Option<(String, String)>,
+    /// Settings: the default proxy's user name and password while typed.
+    proxy_draft: Option<(String, String)>,
     _instance: Option<Instance>,
 }
 
@@ -836,12 +871,21 @@ impl App {
             killswitch: None,
             update: None,
             was_focused: true,
+            keychain: if fake.is_some() {
+                Box::new(keychain::Memory::default())
+            } else {
+                keychain::native()
+            },
+            codes: None,
+            pin_draft: None,
+            proxy_draft: None,
             _instance: instance,
         };
         if let Some(state) = fake {
             app.fake_state(&state);
         }
-        if let Some(pages) = debug_pages() {
+        // Only over the made-up profiles: a screenshot never shows the real ones.
+        if let Some(pages) = debug_pages().filter(|_| app.fake) {
             if pages.last() == Some(&Page::Edit) {
                 let which = std::env::var("POLYTUNNEL_SCREEN").unwrap_or_default();
                 let name = match which.as_str() {
@@ -851,6 +895,9 @@ impl App {
                 };
                 if let Some(profile) = app.profiles.get(name).cloned() {
                     app.open_editor(Editor::from_profile(name, &profile));
+                    if debug_env("POLYTUNNEL_CODES").is_some() {
+                        app.codes = Some(dialogs::CodesUi::new(name, None, false));
+                    }
                 }
             } else {
                 app.pages = pages;
@@ -1061,7 +1108,10 @@ impl App {
         }
     }
 
-    fn open_editor(&mut self, editor: Editor) {
+    fn open_editor(&mut self, mut editor: Editor) {
+        editor.opts.saved = Saved::read(&*self.keychain, editor.original.as_deref());
+        self.codes = None;
+        self.pin_draft = None;
         self.editor_initial = Some(editor.clone());
         self.editor = Some(editor);
         self.go(Page::Edit);
@@ -1131,6 +1181,8 @@ impl App {
         let mut outcome: Option<Result<(), String>> = None;
         let mut lines = Vec::new();
         let mut trusted = Vec::new();
+        let mut changes = Vec::new();
+        let mut hide = false;
         if let Some(worker) = &self.worker {
             while let Ok(event) = worker.events.try_recv() {
                 match event {
@@ -1141,6 +1193,7 @@ impl App {
                         username_label,
                         password_label,
                         username,
+                        save,
                         reply,
                     }) => {
                         self.prompt = Some(PromptUi::Credentials {
@@ -1150,6 +1203,7 @@ impl App {
                             password_label,
                             username: username.unwrap_or_default(),
                             password: String::new(),
+                            save,
                             reply,
                             focused: false,
                         });
@@ -1204,6 +1258,14 @@ impl App {
                         gateway,
                         fingerprint,
                     } => trusted.push((profile, gateway, fingerprint)),
+                    worker::Event::SavePassword {
+                        profile,
+                        username,
+                        save,
+                    } => changes.push(ProfileChange::SavePassword(profile, username, save)),
+                    worker::Event::OtpCounter { profile, counter } => {
+                        changes.push(ProfileChange::OtpCounter(profile, counter));
+                    }
                     worker::Event::PromptClosed => self.prompt = None,
                     worker::Event::Prompt(worker::Prompt::Browser {
                         url,
@@ -1230,6 +1292,9 @@ impl App {
                             Err(e) if e == connect::CANCELLED => (Level::Info, "Cancelled.".into()),
                             Err(e) => (Level::Problem, format!("Could not connect: {e}")),
                         });
+                        if result.is_ok() && self.prefs.connections.hide_on_connect {
+                            hide = true;
+                        }
                         outcome = match result {
                             Ok(_) => Some(Ok(())),
                             Err(e) if e == connect::CANCELLED => None,
@@ -1245,6 +1310,9 @@ impl App {
         }
         for (profile, gateway, fingerprint) in trusted {
             self.save_trusted_certificate(&profile, &gateway, fingerprint);
+        }
+        for change in changes {
+            self.apply_profile_change(change);
         }
         if finished {
             if let (Some(result), Some(profile)) = (outcome, self.attempt.clone()) {
@@ -1262,6 +1330,10 @@ impl App {
             self.browser = None;
             // A browser sign-in may have registered Polytunnel for GlobalProtect links.
             self.links = uri::status();
+            if hide && !self.fake {
+                self.user_closed = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
         }
         if let Some(view) = &mut self.gateways
             && let Some(rx) = &view.pending
@@ -1509,8 +1581,24 @@ impl App {
         }
         self.profiles.profiles.insert(name.clone(), profile);
         let new = editor.original.is_none();
+        let renamed_from = editor.original.clone().filter(|o| o != &name);
+        let secrets = editor.opts.secrets_to_save();
         match self.store() {
             Ok(()) => {
+                if !self.fake {
+                    let moved = match &renamed_from {
+                        Some(old) => keychain::rename_profile(&*self.keychain, old, &name),
+                        None => Ok(()),
+                    };
+                    if let Err(e) = moved.and_then(|()| {
+                        options_form::apply_secrets(&*self.keychain, &name, &secrets)
+                    }) {
+                        self.log_at(
+                            Level::Problem,
+                            format!("The profile was saved, but not its password or codes: {e}"),
+                        );
+                    }
+                }
                 self.selected = Some(name.clone());
                 self.finish_editor();
                 if new && connect_after {
@@ -1562,12 +1650,82 @@ impl App {
         }
     }
 
+    /// A change the sign-in asked for: the saved-password switch (and the username it was
+    /// saved with), or a counter-based token's next counter.
+    fn apply_profile_change(&mut self, change: ProfileChange) {
+        if self.read_only() {
+            return;
+        }
+        let before = self.profiles.clone();
+        let name = match &change {
+            ProfileChange::SavePassword(name, ..) | ProfileChange::OtpCounter(name, _) => {
+                name.clone()
+            }
+        };
+        let Some(profile) = self.profiles.profiles.get_mut(&name) else {
+            return;
+        };
+        match change {
+            ProfileChange::SavePassword(_, username, save) => {
+                if let Some(username) = username {
+                    profile.set_username(username);
+                }
+                profile.options_mut().save_password = save;
+            }
+            ProfileChange::OtpCounter(_, counter) => {
+                if let Some(token) = &mut profile.options_mut().otp {
+                    token.counter = counter;
+                }
+            }
+        }
+        if let Err(e) = self.store() {
+            self.profiles = before;
+            self.log_at(Level::Problem, format!("Could not save the profiles: {e}"));
+        }
+    }
+
+    /// Settings > Forget all: every profile's saved passwords and codes, and the app's own.
+    fn forget_all_secrets(&mut self) {
+        let names: Vec<String> = self.profiles.profiles.keys().cloned().collect();
+        let mut failed = None;
+        for name in names.iter().map(String::as_str).chain([keychain::APP]) {
+            if let Err(e) = keychain::forget_profile(&*self.keychain, name) {
+                failed.get_or_insert(e);
+            }
+        }
+        match failed {
+            None => self.log("Forgot every saved password and code."),
+            Some(e) => self.log_at(
+                Level::Problem,
+                format!("Some saved passwords or codes could not be removed: {e}"),
+            ),
+        }
+    }
+
+    /// Whether anything is saved in the keychain for any profile (or the app).
+    fn anything_saved(&self) -> bool {
+        self.profiles
+            .profiles
+            .keys()
+            .map(String::as_str)
+            .chain([keychain::APP])
+            .any(|name| keychain::has_any(&*self.keychain, name))
+    }
+
     fn delete_profile(&mut self, name: &str) {
         let before = self.profiles.clone();
         self.profiles.profiles.remove(name);
         match self.store() {
             Ok(()) => {
                 self.log(format!("Deleted the profile '{name}'."));
+                if !self.fake
+                    && let Err(e) = keychain::forget_profile(&*self.keychain, name)
+                {
+                    self.log_at(
+                        Level::Warning,
+                        format!("Could not remove its saved password or codes: {e}"),
+                    );
+                }
                 if self.selected.as_deref() == Some(name) {
                     self.selected = self.profiles.profiles.keys().next().cloned();
                 }
@@ -1662,6 +1820,7 @@ type = "fortinet-ssl"
 server = "gw.example.net:10443"
 backup-servers = ["gw2.example.net:10443"]
 trusted-certs = { "gw.example.net:10443" = "sha256:3f9a5c2e71d04b8e6a1c9f37b2e05d48c6a91f0e3b7d25a8e4c1f69b0d73a25e" }
+options = { save-password = true, proxy = "manual", proxy-url = "http://192.0.2.8:3128", reconnect-for = 900 }
 
 [profile.Lab]
 type = "fortinet-ipsec"
@@ -1748,6 +1907,7 @@ impl App {
                     password_label: "Password".into(),
                     username: "a.user".into(),
                     password: String::new(),
+                    save: Some(false),
                     reply,
                     focused: false,
                 });
@@ -2213,6 +2373,7 @@ impl eframe::App for App {
             });
         let ctx = ui.ctx().clone();
         self.prompts(&ctx);
+        self.codes_dialog(&ctx);
         self.confirmations(&ctx);
         if let Some(frames) = &mut self.frames {
             frames.end(ctx.content_rect().width());

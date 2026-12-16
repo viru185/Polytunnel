@@ -591,6 +591,12 @@ pub fn run() -> i32 {
         killswitch_busy: false,
         last_profile: None,
         last_status: None,
+        // Only when it starts with the user's sign-in is on (the start-up entry is ours).
+        connect_on_start: prefs
+            .connections
+            .connect_on_start
+            .clone()
+            .filter(|_| crate::autostart::enabled()),
         prefs,
         prefs_seen: prefs::changed_at(),
         close_hint_said: false,
@@ -657,6 +663,8 @@ struct Agent {
     /// The tray icon's window was destroyed (an installer closing Polytunnel does that): the
     /// icon is gone, so this process ends and a fresh tray can start.
     icon_gone: bool,
+    /// Settings > Startup > Then connect to: still to do once the service answers.
+    connect_on_start: Option<String>,
     status_item: MenuItem,
     primary_item: MenuItem,
     primary_action: Action,
@@ -1190,6 +1198,15 @@ impl ApplicationHandler<UserEvent> for Agent {
             UserEvent::Ipc(Message::Lockdown) => self.ask_lockdown(),
             UserEvent::Ipc(Message::Closed) => self.window_closed(),
             UserEvent::Status(status, killswitch) => {
+                // The start-up connection, once the service answers and nothing is connected.
+                if matches!(status, Ok(Status::Idle {}) | Ok(Status::Failed { .. }))
+                    && let Some(name) = self.connect_on_start.take()
+                {
+                    crate::applog::write("INFO", &format!("connecting to '{name}' at start-up"));
+                    self.connect_profile(name);
+                } else if status.is_ok() {
+                    self.connect_on_start = None;
+                }
                 self.update(status, killswitch);
                 if self.icon_gone {
                     crate::applog::write("INFO", "the tray icon's window was closed; exiting");

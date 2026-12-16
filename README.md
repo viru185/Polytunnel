@@ -171,6 +171,21 @@ server-auth = "certificate"
 transport = "tcp"
 ```
 
+Every profile can also carry connection settings, all optional (the form's Sign-in, Security
+and Advanced sections write them; unset ones use Settings' defaults):
+
+```toml
+[profile.office]
+type = "fortinet-ssl"
+server = "vpn.example.com:10443"
+username = "alice"
+options = { save-password = true, ca-file = "C:/Certs/it-root.pem", proxy = "system", routes = ["10.0.0.0/8"], reconnect-for = 900 }
+```
+
+Saved passwords and authenticator secrets live only in the OS keychain (Windows Credential
+Manager, macOS Keychain, Secret Service), never in the file; see
+[ADR 0006](docs/adr/0006-saved-secrets-and-connection-settings.md).
+
 ### Kill switch
 
 `polytunnel killswitch connected` blocks traffic outside the tunnel while a tunnel is up;

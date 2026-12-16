@@ -16,6 +16,7 @@ use polytunnel_esp::{Cipher, InboundSa, Integrity, Keys, OutboundSa};
 use polytunnel_gp::login::GatewaySession;
 use polytunnel_gp::tunnel::{self, EspHmac, EspSettings, TunnelSettings, frame};
 use polytunnel_gp::{ClientInfo, hip};
+use polytunnel_http::Reach;
 use polytunnel_net::journal::Journal;
 use polytunnel_net::system::System;
 use polytunnel_net::{Prefix, TunnelConfig};
@@ -25,9 +26,9 @@ use tokio::sync::watch;
 use tokio::time::timeout;
 
 use crate::common::{
-    Ended, RECONNECT_FOR, STEP_TIMEOUT, StatusCell, blocking, bring_up, conclude, connected_status,
-    failed, host_port, now_unix, reconnect_delay, reconnecting_status, set, tunnel_ended,
-    until_stopped,
+    Ended, STEP_TIMEOUT, StatusCell, apply_options, blocking, bring_up, conclude, connected_status,
+    dial_tls, failed, host_port, now_unix, reach, reconnect_delay, reconnect_for,
+    reconnecting_status, resolve_route, set, tunnel_ended, until_stopped,
 };
 use crate::packets::{self, Channels, Pump};
 use crate::{info, paths, warn};
@@ -154,23 +155,18 @@ async fn connect_and_run(
     let (client, session) = client_and_session(c);
     info!("connecting to {}", c.gateway);
 
-    // The gateway is resolved once, before the tunnel points DNS at servers that may only be
-    // reachable through it. Every request (configuration, HIP, logout) goes to that address.
+    // The gateway (or the profile's proxy) is resolved once, before the tunnel points DNS at
+    // servers that may only be reachable through it. Every request (configuration, HIP,
+    // logout) goes to that address.
     let (host, port) = host_port(&session.gateway);
-    let gateway_addrs: Vec<SocketAddr> =
-        timeout(STEP_TIMEOUT, tokio::net::lookup_host((host.clone(), port)))
-            .await
-            .map_err(|_| "resolving the gateway timed out".to_string())?
-            .map_err(|e| format!("cannot resolve the gateway: {e}"))?
-            .collect();
-    let gateway_addr = *gateway_addrs.first().ok_or("the gateway has no address")?;
+    let gateway_addrs = resolve_route(&host, port, &c.options).await?;
     let gateway_ips: Vec<IpAddr> = gateway_addrs.iter().map(SocketAddr::ip).collect();
-    let pinned = Some((host.clone(), gateway_ips.clone()));
+    let pinned = reach(None, &c.options, &host, &gateway_addrs);
 
     let settings = {
         let (client, session, pinned) = (client.clone(), session.clone(), pinned.clone());
         let step = blocking(move || {
-            let response = crate::trace::transport_to(None, pinned)
+            let response = crate::trace::transport_reach(&pinned)
                 .send(&tunnel::getconfig_request(&client, &session))
                 .map_err(|e| e.to_string())?;
             tunnel::parse_getconfig(&response).map_err(|e| e.to_string())
@@ -196,7 +192,8 @@ async fn connect_and_run(
 
     let mut servers = gateway_ips.clone();
     servers.extend(settings.gateway_address);
-    let config = tunnel_config(&settings, servers.clone());
+    let mut config = tunnel_config(&settings, servers.clone());
+    apply_options(&mut config, &c.options);
     let device = bring_up(&c.profile, &config, journal, system, status)?;
 
     let (pump, mut channels) =
@@ -235,7 +232,7 @@ async fn connect_and_run(
         &settings,
         &session,
         &host,
-        gateway_addr,
+        &gateway_addrs,
         &mut channels,
         stop,
         status,
@@ -251,7 +248,7 @@ async fn connect_and_run(
 
     let (client, session) = (client.clone(), session.clone());
     let logout = blocking(move || {
-        crate::trace::transport_to(None, pinned)
+        crate::trace::transport_reach(&pinned)
             .send(&tunnel::logout_request(&client, &session))
             .map(|_| ())
             .map_err(|e| e.to_string())
@@ -267,7 +264,7 @@ async fn connect_and_run(
 async fn hip_round(
     client: &ClientInfo,
     session: &GatewaySession,
-    pinned: Option<(String, Vec<IpAddr>)>,
+    pinned: Reach,
     ip: String,
     first: bool,
 ) -> Option<String> {
@@ -284,7 +281,7 @@ async fn hip_round(
     }
     let (client, session) = (client.clone(), session.clone());
     let result = blocking(move || {
-        let http = crate::trace::transport_to(None, pinned);
+        let http = crate::trace::transport_reach(&pinned);
         hip_exchange(&http, &client, &session, &ip, &posture)
     })
     .await;
@@ -336,20 +333,22 @@ async fn transports(
     settings: &TunnelSettings,
     session: &GatewaySession,
     host: &str,
-    gateway_addr: SocketAddr,
+    gateway_addrs: &[SocketAddr],
     channels: &mut Channels,
     stop: &mut watch::Receiver<bool>,
     status: &StatusCell,
     addresses: &[String],
     notice: Option<String>,
 ) -> Result<(), String> {
+    let gateway_addr = *gateway_addrs.first().ok_or("the gateway has no address")?;
+    let proxied = c.options.proxy.is_some();
     // A reconnect keeps when the connection first came up and the gateway's latest verdict.
     let connected = |transport: &str| {
         connected_status(
             status,
             &c.profile,
             host,
-            Some(gateway_addr.ip().to_string()),
+            (!proxied).then(|| gateway_addr.ip().to_string()),
             addresses.to_vec(),
             transport,
             notice.clone(),
@@ -357,11 +356,11 @@ async fn transports(
     };
 
     // Without an IPv6 address on the tunnel, the system's own IPv6 traffic stays out of it.
-    let ipv6 = settings.address_v6.is_some();
-    // ESP when the profile allows it and the gateway offers it; its probe goes to the
-    // gateway's tunnel-side address.
+    let ipv6 = settings.address_v6.is_some() && !c.options.no_ipv6;
+    // ESP when the profile allows it and the gateway offers it (never through a proxy, which
+    // only carries TCP); its probe goes to the gateway's tunnel-side address.
     let esp = match (&settings.esp, settings.address_v4) {
-        (Some(esp), Some((tunnel_ip, _))) if c.allow_esp => {
+        (Some(esp), Some((tunnel_ip, _))) if c.allow_esp && !proxied => {
             let probe_to = match settings.gateway_address {
                 Some(IpAddr::V4(v4)) => Some(v4),
                 _ => match gateway_addr.ip() {
@@ -376,12 +375,13 @@ async fn transports(
 
     // A dropped tunnel is brought back with the same session (the network stays set up, and
     // the kill switch keeps blocking meanwhile): ESP again if it works, else TLS, with growing
-    // pauses, for up to RECONNECT_FOR.
+    // pauses, for as long as the profile says (5 minutes by default).
+    let keep_trying = reconnect_for(&c.options);
     let mut lost: Option<(Instant, String)> = None;
     let mut attempt = 0u32;
     loop {
         if let Some((since, reason)) = &lost {
-            if since.elapsed() > RECONNECT_FOR {
+            if since.elapsed() > keep_trying {
                 return Err(format!(
                     "the tunnel was lost ({reason}) and could not be brought back"
                 ));
@@ -431,7 +431,13 @@ async fn transports(
         }
         let opened = until_stopped(
             stop,
-            open_tls(host, gateway_addr, session, &settings.tunnel_path),
+            open_tls(
+                host,
+                gateway_addrs,
+                &c.options,
+                session,
+                &settings.tunnel_path,
+            ),
         )
         .await;
         match opened {
@@ -456,22 +462,14 @@ async fn transports(
 
 async fn open_tls(
     host: &str,
-    addr: SocketAddr,
+    addrs: &[SocketAddr],
+    options: &polytunnel_core::ipc::TunnelOptions,
     session: &GatewaySession,
     path: &str,
 ) -> Result<tokio_native_tls::TlsStream<TcpStream>, String> {
-    let tcp = timeout(STEP_TIMEOUT, TcpStream::connect(addr))
-        .await
-        .map_err(|_| "connecting to the gateway timed out".to_string())?
-        .map_err(|e| format!("cannot connect to the gateway: {e}"))?;
-    let connector = native_tls::TlsConnector::new().map_err(|e| e.to_string())?;
-    let mut tls = timeout(
-        STEP_TIMEOUT,
-        tokio_native_tls::TlsConnector::from(connector).connect(host, tcp),
-    )
-    .await
-    .map_err(|_| "the TLS handshake timed out".to_string())?
-    .map_err(|e| format!("TLS: {e}"))?;
+    // The gateway's own port (the addresses may be the proxy's).
+    let port = host_port(&session.gateway).1;
+    let mut tls = dial_tls(host, port, addrs, None, options).await?;
     tls.write_all(&tunnel::tunnel_request(session, path))
         .await
         .map_err(|e| e.to_string())?;
