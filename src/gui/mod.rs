@@ -25,9 +25,9 @@ use polytunnel_core::Secret;
 use polytunnel_core::ipc::{KillSwitchSettings, Status};
 use polytunnel_core::pin::CertFingerprint;
 use polytunnel_core::profile::{
-    AnyConnectProfile, EapMethodName, FortinetIpsecProfile, FortinetSslProfile, GatewayPolicy,
-    GlobalProtectProfile, IpsecTransport, ProbeMethod, Profile, Profiles, ZscalerProfile,
-    normalize_server, valid_host,
+    AnyConnectProfile, EapMethodName, F5Profile, FortinetIpsecProfile, FortinetSslProfile,
+    GatewayPolicy, GlobalProtectProfile, IpsecTransport, ProbeMethod, Profile, Profiles,
+    ZscalerProfile, normalize_server, valid_host,
 };
 use polytunnel_gp::rank::Ranking;
 use polytunnel_http::CertInfo;
@@ -164,6 +164,7 @@ enum Kind {
     FortinetIpsec,
     AnyConnect,
     Zscaler,
+    F5,
 }
 
 /// The profile form.
@@ -199,6 +200,8 @@ struct Editor {
     forti_base: FortinetSslProfile,
     ipsec_base: FortinetIpsecProfile,
     ac_base: AnyConnectProfile,
+    /// F5: the profile being edited (its trusted certificates are edited in `forti_base`).
+    f5_base: F5Profile,
     /// Zscaler: the profile being edited (`server` holds its PAC address and `realm` its
     /// sign-in page).
     zs_base: ZscalerProfile,
@@ -235,6 +238,7 @@ impl Editor {
             ipsec_base: FortinetIpsecProfile::default(),
             ac_base: AnyConnectProfile::default(),
             zs_base: ZscalerProfile::default(),
+            f5_base: F5Profile::default(),
             opts: OptionsForm::default(),
             error: None,
         }
@@ -315,6 +319,22 @@ impl Editor {
                 realm: text(&p.sign_in_url),
                 zs_base: p.clone(),
                 ..Editor::new(Kind::Zscaler)
+            },
+            Profile::F5(p) => Editor {
+                original: Some(name.to_string()),
+                name: name.to_string(),
+                server: p.server.clone(),
+                username: text(&p.username),
+                realm: text(&p.domain),
+                backups: p.backup_servers.clone(),
+                server_cert: p.server_cert.map(|c| c.to_string()).unwrap_or_default(),
+                forti_base: FortinetSslProfile {
+                    server_cert: p.server_cert,
+                    trusted_certs: p.trusted_certs.clone(),
+                    ..FortinetSslProfile::default()
+                },
+                f5_base: p.clone(),
+                ..Editor::new(Kind::F5)
             },
         }
     }
@@ -415,6 +435,22 @@ impl Editor {
                     None => None,
                 },
                 ..self.zs_base.clone()
+            }),
+            Kind::F5 => Profile::F5(F5Profile {
+                options,
+                server: self.server.trim().to_string(),
+                backup_servers: backups,
+                username: opt(&self.username),
+                domain: opt(&self.realm),
+                server_cert: match self.server_cert.trim() {
+                    "" => None,
+                    pin => Some(
+                        pin.parse()
+                            .map_err(|e| format!("Server certificate: {e}."))?,
+                    ),
+                },
+                trusted_certs: self.forti_base.trusted_certs.clone(),
+                ..self.f5_base.clone()
             }),
             Kind::FortinetIpsec => {
                 let group: u16 = self
@@ -1526,6 +1562,7 @@ impl App {
                 Profile::FortinetIpsec(p) => p.server.clone(),
                 Profile::AnyConnect(p) => p.server.clone(),
                 Profile::Zscaler(p) => p.pac_url.clone(),
+                Profile::F5(p) => p.server.clone(),
             };
             (p.kind().to_string(), server.trim().to_ascii_lowercase())
         };

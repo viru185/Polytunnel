@@ -239,6 +239,11 @@ fn connect_request(args: &AuthArgs) -> Result<Connect, String> {
         Profile::Zscaler(_) => {
             return Err("a Zscaler profile has no tunnel for the service".into());
         }
+        Profile::F5(p) => {
+            let prepared = auth::cli_prepare(args, &p.server, &p.options)?;
+            let login = auth::f5_login(&p, auth::profile_name(args), &prepared)?;
+            crate::f5::connect_request(profile, &p, login, &prepared)
+        }
         Profile::FortinetIpsec(p) => {
             let io = |e: std::io::Error| e.to_string();
             let server = ipsec::server_host(&p)?;

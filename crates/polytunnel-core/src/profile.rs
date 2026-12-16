@@ -83,6 +83,9 @@ pub enum Profile {
     /// Zscaler Internet Access through the company's PAC file: no tunnel, the user's system
     /// proxy points at it while connected.
     Zscaler(ZscalerProfile),
+    /// F5 BIG-IP SSL VPN (Access Policy Manager's network access).
+    #[serde(rename = "f5")]
+    F5(F5Profile),
 }
 
 impl Profile {
@@ -94,6 +97,7 @@ impl Profile {
             Profile::FortinetIpsec(p) => &p.options,
             Profile::AnyConnect(p) => &p.options,
             Profile::Zscaler(p) => &p.options,
+            Profile::F5(p) => &p.options,
         }
     }
 
@@ -104,6 +108,7 @@ impl Profile {
             Profile::FortinetIpsec(p) => &mut p.options,
             Profile::AnyConnect(p) => &mut p.options,
             Profile::Zscaler(p) => &mut p.options,
+            Profile::F5(p) => &mut p.options,
         }
     }
 
@@ -117,6 +122,7 @@ impl Profile {
             Profile::AnyConnect(p) => &mut p.username,
             // Zscaler signs in on the company's own page, never through Polytunnel.
             Profile::Zscaler(_) => return,
+            Profile::F5(p) => &mut p.username,
         };
         *slot = Some(username);
     }
@@ -128,6 +134,7 @@ impl Profile {
             Profile::FortinetIpsec(p) => p.username.as_deref(),
             Profile::AnyConnect(p) => p.username.as_deref(),
             Profile::Zscaler(_) => None,
+            Profile::F5(p) => p.username.as_deref(),
         }
     }
 
@@ -138,6 +145,7 @@ impl Profile {
             Profile::FortinetIpsec(_) => "Fortinet IPsec",
             Profile::AnyConnect(_) => "Cisco AnyConnect",
             Profile::Zscaler(_) => "Zscaler Internet Access",
+            Profile::F5(_) => "F5 BIG-IP",
         }
     }
 }
@@ -268,6 +276,50 @@ pub struct AnyConnectProfile {
 }
 
 impl AnyConnectProfile {
+    /// Every server, in the order to try them.
+    pub fn servers(&self) -> Vec<String> {
+        gateway_list(&self.server, &self.backup_servers)
+    }
+
+    /// The certificate trusted on one server (`host:port`): its own entry in
+    /// `trusted-certs`, else `server-cert`. `None`: the system decides.
+    pub fn trusted_cert(&self, gateway: &str) -> Option<CertFingerprint> {
+        trusted_in(&self.trusted_certs, self.server_cert, gateway)
+    }
+}
+
+/// An F5 BIG-IP server (Access Policy Manager's network access, "SSL VPN").
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct F5Profile {
+    /// Server address: `vpn.example.com`, `vpn.example.com:8443` or an `https://` URL.
+    pub server: String,
+    /// More servers (same forms as `server`), tried in order when the ones before cannot be
+    /// reached.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub backup_servers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    /// The domain to choose on the sign-in page (its list). Unset: the server's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+    /// The network access resource to connect, by name or caption. Unset: the first one the
+    /// server lists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
+    /// Trust exactly this certificate (its SHA-256) on every server. Unset: the system
+    /// decides (or `trusted-certs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_cert: Option<CertFingerprint>,
+    /// Certificates trusted for single servers, by `host:port`: what "Always trust" saves.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub trusted_certs: BTreeMap<String, CertFingerprint>,
+    /// Shared connection settings (see [`crate::options`]).
+    #[serde(default, skip_serializing_if = "ConnectionOptions::is_empty")]
+    pub options: ConnectionOptions,
+}
+
+impl F5Profile {
     /// Every server, in the order to try them.
     pub fn servers(&self) -> Vec<String> {
         gateway_list(&self.server, &self.backup_servers)
@@ -853,6 +905,39 @@ pac-url = "https://pac.example.net/proxy.pac"
         let typo =
             "[profile.x]\ntype = \"zscaler\"\npac-url = \"https://pac.example.net\"\npac = 1\n";
         assert!(Profiles::parse(typo).is_err());
+    }
+
+    #[test]
+    fn f5_profiles() {
+        let text = r#"
+[profile.branch]
+type = "f5"
+server = "vpn.example.com"
+backup-servers = ["vpn2.example.com:8443"]
+username = "a.user"
+domain = "Staff"
+resource = "/Common/staff_vpn"
+trusted-certs = { "vpn2.example.com:8443" = "sha256:3f9a5c2e71d04b8e6a1c9f37b2e05d48c6a91f0e3b7d25a8e4c1f69b0d73a25e" }
+options = { save-password = true }
+"#;
+        let profiles = Profiles::parse(text).unwrap();
+        let Some(Profile::F5(branch)) = profiles.get("branch") else {
+            panic!("expected an F5 profile");
+        };
+        assert_eq!(
+            branch.servers(),
+            ["vpn.example.com", "vpn2.example.com:8443"]
+        );
+        assert_eq!(branch.domain.as_deref(), Some("Staff"));
+        assert_eq!(branch.resource.as_deref(), Some("/Common/staff_vpn"));
+        assert!(branch.trusted_cert("vpn2.example.com:8443").is_some());
+        assert!(branch.trusted_cert("vpn.example.com:443").is_none());
+        assert_eq!(profiles.get("branch").unwrap().kind(), "F5 BIG-IP");
+        let again = Profiles::parse(&profiles.to_toml()).unwrap();
+        assert_eq!(again, profiles);
+        assert!(
+            Profiles::parse("[profile.x]\ntype = \"f5\"\nserver = \"a\"\ngroup = \"b\"\n").is_err()
+        );
     }
 
     #[test]

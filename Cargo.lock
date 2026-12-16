@@ -3828,6 +3828,7 @@ dependencies = [
  "native-tls",
  "polytunnel-anyconnect",
  "polytunnel-core",
+ "polytunnel-f5",
  "polytunnel-forti",
  "polytunnel-gp",
  "polytunnel-http",
@@ -3884,6 +3885,7 @@ dependencies = [
  "polytunnel-anyconnect",
  "polytunnel-core",
  "polytunnel-esp",
+ "polytunnel-f5",
  "polytunnel-forti",
  "polytunnel-gp",
  "polytunnel-http",
@@ -3915,6 +3917,19 @@ dependencies = [
  "sha2",
  "subtle",
  "zeroize",
+]
+
+[[package]]
+name = "polytunnel-f5"
+version = "0.1.1"
+dependencies = [
+ "base64",
+ "form_urlencoded",
+ "polytunnel-core",
+ "polytunnel-http",
+ "rcgen",
+ "rustls",
+ "serde_json",
 ]
 
 [[package]]

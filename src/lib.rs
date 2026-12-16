@@ -14,6 +14,7 @@ pub mod connect;
 pub mod connections;
 pub mod embedded;
 pub mod emit;
+pub mod f5;
 pub mod forticlient;
 pub mod gateways;
 pub mod gui;

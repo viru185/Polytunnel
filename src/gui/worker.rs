@@ -15,8 +15,8 @@ use polytunnel_core::ipc;
 use polytunnel_core::options::{ConnectionOptions, OtpKind, OtpToken};
 use polytunnel_core::pin::CertFingerprint;
 use polytunnel_core::profile::{
-    AnyConnectProfile, FortinetIpsecProfile, FortinetSslProfile, GlobalProtectProfile, Profile,
-    normalize_server,
+    AnyConnectProfile, F5Profile, FortinetIpsecProfile, FortinetSslProfile, GlobalProtectProfile,
+    Profile, normalize_server,
 };
 use polytunnel_forti::FortiError;
 use polytunnel_gp::GpError;
@@ -187,6 +187,7 @@ fn run(
         Profile::FortinetIpsec(p) => ipsec_request(name, p, events, &defaults, &secrets)?,
         Profile::AnyConnect(p) => login_anyconnect(name, p, events, &defaults, &secrets)?,
         Profile::Zscaler(_) => unreachable!("connected above"),
+        Profile::F5(p) => login_f5(name, p, events, &defaults, &secrets)?,
     };
     if cancel.load(Ordering::SeqCst) {
         return Err("cancelled".into());
@@ -839,6 +840,188 @@ impl polytunnel_anyconnect::Prompter for AcPrompter<'_> {
             reply,
         }));
         let values = answer.recv().ok().flatten().ok_or(AcError::Cancelled)?;
+        if questions.iter().any(|i| i.kind == InputKind::Password) {
+            self.password_sent = true;
+        }
+        Ok(questions
+            .iter()
+            .zip(values)
+            .map(|(i, v)| (i.name.clone(), v))
+            .collect())
+    }
+
+    fn progress(&mut self, line: &str) {
+        self.events.progress(line.to_string());
+    }
+}
+
+fn login_f5(
+    name: &str,
+    p: &F5Profile,
+    events: &Notifier,
+    defaults: &ConnectionDefaults,
+    secrets: &SignIn,
+) -> Result<ipc::Connect, String> {
+    let first = normalize_server(&p.server).map_err(|e| e.to_string())?;
+    let bare_host = polytunnel_core::profile::host_of(&first);
+    let prepared = prepare(
+        name,
+        &bare_host,
+        &p.options,
+        defaults,
+        secrets.keychain,
+        events,
+    )?;
+    let mut net = crate::f5::Network {
+        domain: p.domain.as_deref().filter(|d| !d.trim().is_empty()),
+        options: &prepared.options,
+    };
+    let mut prompter = F5Prompter {
+        name,
+        events,
+        secrets,
+        username: p.username.clone().filter(|u| !u.trim().is_empty()),
+        password_sent: false,
+    };
+    let mut strict_refusal: Option<String> = None;
+    let outcome = crate::f5::login_any(
+        p,
+        &mut net,
+        &mut |line| events.progress(line),
+        &mut |gateway, info, previous| {
+            if defaults.strict_certificates {
+                strict_refusal = Some(format!(
+                    "the certificate of {gateway} is not trusted, and Settings > Only trust \
+                     known certificates is on"
+                ));
+                return Trust::Cancel;
+            }
+            let (reply, answer) = mpsc::channel();
+            events.send(Event::Prompt(Prompt::Certificate {
+                server: gateway.to_string(),
+                info: Box::new(info.clone()),
+                previous,
+                reply,
+            }));
+            answer.recv().unwrap_or(Trust::Cancel)
+        },
+        &mut prompter,
+    );
+    for (gateway, fingerprint) in outcome.always {
+        events.send(Event::TrustCertificate {
+            profile: name.to_string(),
+            gateway,
+            fingerprint,
+        });
+    }
+    let login = outcome
+        .result
+        .map_err(|e| strict_refusal.take().unwrap_or(e))?;
+    Ok(crate::f5::connect_request(
+        name.to_string(),
+        p,
+        login,
+        &prepared,
+    ))
+}
+
+/// Answers F5 BIG-IP sign-in pages in the window, like [`AcPrompter`]: username and password
+/// in the sign-in dialog (or the saved password), a code from the saved token or the code
+/// dialog, anything else in one dialog with every field.
+struct F5Prompter<'a> {
+    name: &'a str,
+    events: &'a Notifier,
+    secrets: &'a SignIn<'a>,
+    username: Option<String>,
+    /// A password went in during this sign-in.
+    password_sent: bool,
+}
+
+impl polytunnel_f5::Prompter for F5Prompter<'_> {
+    fn answer(
+        &mut self,
+        form: &polytunnel_f5::form::Form,
+    ) -> Result<Vec<(String, Secret)>, polytunnel_f5::F5Error> {
+        use crate::f5::{form_message, is_code, is_username};
+        use polytunnel_f5::F5Error;
+        use polytunnel_f5::form::InputKind;
+        let questions: Vec<_> = form.questions().collect();
+        let mut message = form_message(form);
+        let user = questions.iter().position(|i| is_username(i));
+        let password = questions
+            .iter()
+            .position(|i| i.kind == InputKind::Password && !is_code(i, self.password_sent));
+        if let Some(password) = password
+            && questions.len() <= 2
+            && (user.is_some() || questions.len() == 1)
+        {
+            let turned_down = form.error.is_some() && self.password_sent;
+            if turned_down {
+                message = Some(self.secrets.rejected());
+            }
+            let saved = if turned_down {
+                None
+            } else {
+                self.secrets.saved_for(self.username.as_deref())
+            };
+            let (username, secret) = match saved {
+                Some(login) => login,
+                None => self
+                    .secrets
+                    .ask(
+                        format!("Sign in to {}", self.name),
+                        message,
+                        (
+                            user.map_or("Username", |u| questions[u].label.trim_end_matches(':')),
+                            questions[password].label.trim_end_matches(':'),
+                        ),
+                        self.username.clone(),
+                    )
+                    .ok_or(F5Error::Cancelled)?,
+            };
+            self.username = Some(username.clone());
+            self.password_sent = true;
+            let mut answers = vec![(questions[password].name.clone(), secret)];
+            if let Some(user) = user {
+                answers.push((questions[user].name.clone(), Secret::new(username)));
+            }
+            return Ok(answers);
+        }
+        if let [code] = questions.as_slice()
+            && code.kind == InputKind::Password
+        {
+            if form.error.is_none()
+                && let Some(value) = self.secrets.code()
+            {
+                self.events
+                    .progress("Answering the code question with the saved token...");
+                return Ok(vec![(code.name.clone(), value)]);
+            }
+            let text = message.unwrap_or_else(|| code.label.trim_end_matches(':').to_string());
+            let value = ask_hidden(self.events, "Verification code".into(), text)
+                .ok_or(F5Error::Cancelled)?;
+            return Ok(vec![(code.name.clone(), value)]);
+        }
+        // Anything else: one dialog with every question.
+        let (reply, answer) = mpsc::channel();
+        self.events.send(Event::Prompt(Prompt::Fields {
+            title: form
+                .title
+                .clone()
+                .unwrap_or_else(|| "The server needs more sign-in details".into()),
+            message: message.unwrap_or_else(|| "Answer the server's questions.".into()),
+            fields: questions
+                .iter()
+                .map(|i| {
+                    (
+                        i.label.trim_end_matches(':').to_string(),
+                        i.kind == InputKind::Password,
+                    )
+                })
+                .collect(),
+            reply,
+        }));
+        let values = answer.recv().ok().flatten().ok_or(F5Error::Cancelled)?;
         if questions.iter().any(|i| i.kind == InputKind::Password) {
             self.password_sent = true;
         }

@@ -181,6 +181,10 @@ impl Manager {
                 answers = Some(tx);
                 self.runtime.spawn(ipsec::run(*c, run_status, stop_rx, rx))
             }
+            Connect::F5(c) => {
+                info!("connect request for profile '{profile}' (F5 BIG-IP)");
+                self.runtime.spawn(crate::f5::run(*c, run_status, stop_rx))
+            }
         };
         *self.current.lock().unwrap_or_else(|e| e.into_inner()) = Some(Running {
             stop,

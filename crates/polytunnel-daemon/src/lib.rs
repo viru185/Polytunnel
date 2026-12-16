@@ -10,6 +10,7 @@ pub mod anyconnect;
 pub mod author;
 pub mod cli;
 pub mod common;
+pub mod f5;
 pub mod forti;
 pub mod gp;
 pub mod ipc_server;

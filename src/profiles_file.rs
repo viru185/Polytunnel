@@ -36,8 +36,8 @@ pub fn save_profiles(profiles: &Profiles) -> Result<(), String> {
     write_with_backup(&path, &profiles.to_toml())
 }
 
-/// Makes Fortinet SSL VPN profile `name` always trust `fingerprint` on `gateway` (a
-/// `trusted-certs` key, `host:port`).
+/// Makes Fortinet SSL VPN or F5 BIG-IP profile `name` always trust `fingerprint` on
+/// `gateway` (a `trusted-certs` key, `host:port`).
 pub fn trust_certificate(
     profiles: &mut Profiles,
     name: &str,
@@ -50,6 +50,10 @@ pub fn trust_certificate(
             Ok(())
         }
         Some(Profile::AnyConnect(p)) => {
+            p.trusted_certs.insert(gateway.to_string(), fingerprint);
+            Ok(())
+        }
+        Some(Profile::F5(p)) => {
             p.trusted_certs.insert(gateway.to_string(), fingerprint);
             Ok(())
         }
@@ -172,6 +176,21 @@ mod tests {
         assert!(matches!(
             profiles.get("campus"),
             Some(Profile::AnyConnect(p)) if p.trusted_cert("vpn.example.edu:443") == Some(pin)
+        ));
+    }
+
+    #[test]
+    fn f5_profiles_take_always_trust_too() {
+        let mut profiles = Profiles::default();
+        profiles.profiles.insert(
+            "branch".into(),
+            Profile::F5(polytunnel_core::profile::F5Profile::default()),
+        );
+        let pin: CertFingerprint = "cd".repeat(32).parse().unwrap();
+        trust_certificate(&mut profiles, "branch", "vpn.example.com:443", pin).unwrap();
+        assert!(matches!(
+            profiles.get("branch"),
+            Some(Profile::F5(p)) if p.trusted_cert("vpn.example.com:443") == Some(pin)
         ));
     }
 }
