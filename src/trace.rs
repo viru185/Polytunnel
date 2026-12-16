@@ -7,8 +7,8 @@ use std::io;
 use std::path::PathBuf;
 
 use polytunnel_core::pin::CertFingerprint;
-use polytunnel_http::UreqTransport;
 use polytunnel_http::trace::Traced;
+use polytunnel_http::{Reach, UreqTransport};
 
 use crate::paths;
 
@@ -42,4 +42,9 @@ pub fn set(on: bool) -> io::Result<()> {
 /// The HTTPS transport for logins: traced while tracing is on.
 pub fn transport(pin: Option<CertFingerprint>) -> Traced<UreqTransport> {
     Traced::new(UreqTransport::with_server_cert(pin), enabled().then(file))
+}
+
+/// Like [`transport`], as the profile's connection settings say (proxy, TLS, user agent).
+pub fn transport_reach(reach: &Reach) -> Traced<UreqTransport> {
+    Traced::new(UreqTransport::reach(reach), enabled().then(file))
 }

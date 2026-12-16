@@ -46,10 +46,12 @@ post_install_script = "systemctl daemon-reload; systemctl enable --now polytunne
 pre_uninstall_script = "systemctl disable --now polytunnel-daemon.service || true"
 
 [dependencies]
+base64.workspace = true
 dirs.workspace = true
 eframe.workspace = true
 egui_virtual_list.workspace = true
 getrandom.workspace = true
+hmac.workspace = true
 interprocess.workspace = true
 lexopt.workspace = true
 native-tls.workspace = true
@@ -60,10 +62,13 @@ polytunnel-http.workspace = true
 rpassword.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha1.workspace = true
+sha2.workspace = true
 socket2.workspace = true
 toml.workspace = true
 tray-icon.workspace = true
 winit.workspace = true
+zeroize.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 # Same version interprocess uses, for building security descriptors from SDDL.
@@ -75,11 +80,13 @@ windows-sys = { workspace = true, features = [
     "Win32_Networking_WinSock",
     "Win32_Security",
     "Win32_Security_Authorization",
+    "Win32_Security_Credentials",
     "Win32_System_Console",
     "Win32_System_LibraryLoader",
     "Win32_System_Registry",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
+    "Win32_UI_Controls_Dialogs",
     "Win32_UI_HiDpi",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
@@ -88,9 +95,16 @@ windows-sys = { workspace = true, features = [
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# Already in the tree through native-tls; the login keychain for saved secrets.
+security-framework = "3.7.0"
+
 [target.'cfg(target_os = "linux")'.dependencies]
 eframe = { workspace = true, features = ["x11", "wayland"] }
 tray-icon = { workspace = true, features = ["ksni"] }
+
+[dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 
 [build-dependencies]
 ico = "0.6.0"
@@ -175,8 +189,8 @@ p384 = { version = "0.14.0", default-features = false, features = ["ecdh", "allo
 rpassword = "7.5.5"
 sha1 = "0.11.0"
 sha2 = "0.11.2"
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 socket2 = { version = "0.6.5", features = ["all"] }
 subtle = "2.6.1"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }

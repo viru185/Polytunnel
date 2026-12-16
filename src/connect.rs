@@ -8,7 +8,7 @@ use interprocess::local_socket::{Stream, prelude::*};
 use polytunnel_core::Secret;
 use polytunnel_core::ipc::{
     self, ClientFacts, Connect, FortiConnect, GpConnect, KillSwitchMode, KillSwitchSettings,
-    PROTOCOL_VERSION, Prompt, Request, Response, Status,
+    PROTOCOL_VERSION, Prompt, Request, Response, Status, TunnelOptions,
 };
 use polytunnel_core::profile::Profile;
 use polytunnel_gp::ClientInfo;
@@ -168,6 +168,7 @@ pub fn gp_connect(
     client: ClientInfo,
     session: GatewaySession,
     app_version: Option<String>,
+    prepared: &crate::connections::Prepared,
 ) -> Connect {
     Connect::GlobalProtect(Box::new(GpConnect {
         profile,
@@ -185,7 +186,8 @@ pub fn gp_connect(
             host_id: client.host_id,
             app_version,
         },
-        allow_esp: true,
+        allow_esp: prepared.udp,
+        options: prepared.options.clone(),
     }))
 }
 
@@ -195,13 +197,15 @@ pub fn forti_connect(
     server: String,
     cookie: Secret,
     server_cert: Option<polytunnel_core::pin::CertFingerprint>,
+    options: TunnelOptions,
 ) -> Connect {
-    Connect::FortinetSsl(FortiConnect {
+    Connect::FortinetSsl(Box::new(FortiConnect {
         profile,
         server,
         cookie,
         server_cert,
-    })
+        options,
+    }))
 }
 
 /// Builds the service request from a finished login.
@@ -209,18 +213,20 @@ fn connect_request(args: &AuthArgs) -> Result<Connect, String> {
     let profile = label(args);
     Ok(match auth::resolve(args)? {
         Profile::GlobalProtect(p) => {
-            let GpLogin { client, result } = auth::gp_login(&p, args)?;
+            let prepared = auth::cli_prepare(args, &p.portal, &p.options)?;
+            let GpLogin { client, result } = auth::gp_login(&p, args, &prepared)?;
             let version = polytunnel_gp::client::announced_version(
                 p.client_version.as_deref(),
                 result.config.version.as_deref(),
             );
-            gp_connect(profile, client, result.session, version)
+            gp_connect(profile, client, result.session, version, &prepared)
         }
         Profile::FortinetSsl(p) => {
+            let prepared = auth::cli_prepare(args, &p.server, &p.options)?;
             let FortiLogin {
                 base, cookie, pin, ..
-            } = auth::forti_login(&p, auth::profile_name(args))?;
-            forti_connect(profile, base, cookie, pin)
+            } = auth::forti_login(&p, auth::profile_name(args), &prepared)?;
+            forti_connect(profile, base, cookie, pin, prepared.options)
         }
         Profile::FortinetIpsec(p) => {
             let io = |e: std::io::Error| e.to_string();
@@ -236,11 +242,16 @@ fn connect_request(args: &AuthArgs) -> Result<Connect, String> {
                     Some(u) => u.clone(),
                     None => prompter::ask("Username: ").map_err(io)?,
                 };
-                Some((username, prompter::ask_secret("Password: ").map_err(io)?))
+                let saves = p.username.is_some() && p.options.save_password;
+                Some((
+                    username,
+                    auth::saved_or_ask(auth::profile_name(args), saves)?,
+                ))
             } else {
                 None
             };
-            ipsec::connect_request(profile, &p, ipsec::Secrets { psk, xauth })?
+            let options = ipsec::tunnel_options(&p.options, &crate::connections::load_defaults())?;
+            ipsec::connect_request(profile, &p, ipsec::Secrets { psk, xauth }, options)?
         }
     })
 }

@@ -16,13 +16,18 @@
 //! dh-group = 14
 //! ```
 //!
-//! Secrets are never stored here: they live in the operating system's keyring.
+//! Each profile may also have an `options` table with the settings every type shares (see
+//! [`crate::options`]).
+//!
+//! Secrets are never stored here: saved passwords and authenticator secrets live in the
+//! operating system's keychain.
 
 use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use crate::options::ConnectionOptions;
 use crate::pin::CertFingerprint;
 
 /// The operating system reported to a VPN server. Polytunnel reports the real one unless a
@@ -75,6 +80,42 @@ pub enum Profile {
 }
 
 impl Profile {
+    /// The profile's shared connection settings.
+    pub fn options(&self) -> &ConnectionOptions {
+        match self {
+            Profile::GlobalProtect(p) => &p.options,
+            Profile::FortinetSsl(p) => &p.options,
+            Profile::FortinetIpsec(p) => &p.options,
+        }
+    }
+
+    pub fn options_mut(&mut self) -> &mut ConnectionOptions {
+        match self {
+            Profile::GlobalProtect(p) => &mut p.options,
+            Profile::FortinetSsl(p) => &mut p.options,
+            Profile::FortinetIpsec(p) => &mut p.options,
+        }
+    }
+
+    /// The username the profile signs in with, if it names one.
+    /// Sets the username (sign-in remembers it with a saved password).
+    pub fn set_username(&mut self, username: String) {
+        let slot = match self {
+            Profile::GlobalProtect(p) => &mut p.username,
+            Profile::FortinetSsl(p) => &mut p.username,
+            Profile::FortinetIpsec(p) => &mut p.username,
+        };
+        *slot = Some(username);
+    }
+
+    pub fn username(&self) -> Option<&str> {
+        match self {
+            Profile::GlobalProtect(p) => p.username.as_deref(),
+            Profile::FortinetSsl(p) => p.username.as_deref(),
+            Profile::FortinetIpsec(p) => p.username.as_deref(),
+        }
+    }
+
     pub fn kind(&self) -> &'static str {
         match self {
             Profile::GlobalProtect(_) => "GlobalProtect",
@@ -113,6 +154,9 @@ pub struct GlobalProtectProfile {
     /// Sign in in Polytunnel's own login window instead of the default browser.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embedded_login: Option<bool>,
+    /// Shared connection settings (see [`crate::options`]).
+    #[serde(default, skip_serializing_if = "ConnectionOptions::is_empty")]
+    pub options: ConnectionOptions,
 }
 
 /// How priority and speed are combined when picking the best GlobalProtect gateway.
@@ -160,6 +204,9 @@ pub struct FortinetSslProfile {
     /// "Always trust" saves. A gateway's own entry wins over `server-cert`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub trusted_certs: BTreeMap<String, CertFingerprint>,
+    /// Shared connection settings (see [`crate::options`]).
+    #[serde(default, skip_serializing_if = "ConnectionOptions::is_empty")]
+    pub options: ConnectionOptions,
 }
 
 impl FortinetSslProfile {
@@ -198,6 +245,22 @@ pub fn gateway_key(server: &str) -> Result<String, ProfileError> {
     } else {
         format!("{authority}:443")
     })
+}
+
+/// The host name (or address, without brackets) of a server as profiles write it:
+/// `https://host:port/path`, `host:port` or `host`.
+pub fn host_of(server: &str) -> String {
+    let rest = server.trim();
+    let rest = rest.split_once("://").map_or(rest, |(_, r)| r);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = match authority.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or_default(),
+        None => authority
+            .rsplit_once(':')
+            .filter(|(h, p)| !h.contains(':') && p.chars().all(|c| c.is_ascii_digit()))
+            .map_or(authority, |(h, _)| h),
+    };
+    host.to_ascii_lowercase()
 }
 
 /// `first` and then `more`, trimmed, without blanks or repeats.
@@ -286,6 +349,9 @@ pub struct FortinetIpsecProfile {
     /// The gateway's TCP port for `transport = "tcp"` (default 443).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tcp_port: Option<u16>,
+    /// Shared connection settings (see [`crate::options`]).
+    #[serde(default, skip_serializing_if = "ConnectionOptions::is_empty")]
+    pub options: ConnectionOptions,
 }
 
 impl FortinetIpsecProfile {
@@ -633,6 +699,61 @@ server-cert = "{old}"
         );
         assert_eq!(gateway_key("198.51.100.4").unwrap(), "198.51.100.4:443");
         assert!(gateway_key("http://vpn.example.com").is_err());
+    }
+
+    #[test]
+    fn hosts_of_servers() {
+        assert_eq!(
+            host_of("https://VPN.example.test:10443/remote"),
+            "vpn.example.test"
+        );
+        assert_eq!(host_of("vpn.example.test"), "vpn.example.test");
+        assert_eq!(host_of("vpn.example.test:443"), "vpn.example.test");
+        assert_eq!(host_of("https://[2001:db8::1]:443"), "2001:db8::1");
+        assert_eq!(host_of("2001:db8::1"), "2001:db8::1");
+    }
+
+    #[test]
+    fn shared_options_round_trip_in_their_own_table() {
+        let text = r#"
+[profile.office]
+type = "fortinet-ssl"
+server = "vpn.example.net:10443"
+
+[profile.office.options]
+save-password = true
+udp = false
+reconnect-for = 900
+proxy = "manual"
+proxy-url = "http://proxy.example.com:8080"
+routes = ["10.0.0.0/8"]
+server-ip = "192.0.2.10"
+
+[profile.office.options.otp]
+kind = "hotp"
+counter = 7
+
+[profile.work]
+type = "global-protect"
+portal = "vpn.example.com"
+"#;
+        let profiles = Profiles::parse(text).unwrap();
+        let office = profiles.get("office").unwrap().options();
+        assert!(office.save_password);
+        assert_eq!(office.udp, Some(false));
+        assert_eq!(office.proxy, Some(crate::options::ProxyMode::Manual));
+        assert_eq!(office.server_ip, Some("192.0.2.10".parse().unwrap()));
+        let otp = office.otp.as_ref().unwrap();
+        assert_eq!(
+            (otp.kind, otp.digits, otp.period, otp.counter),
+            (crate::options::OtpKind::Hotp, 6, 30, 7)
+        );
+        assert!(profiles.get("work").unwrap().options().is_empty());
+        let toml = profiles.to_toml();
+        assert_eq!(toml.matches("options").count(), 2, "{toml}");
+        assert_eq!(Profiles::parse(&toml).unwrap(), profiles);
+        // Unknown options are refused, like unknown profile fields.
+        assert!(Profiles::parse(&text.replace("udp = false", "upd = false")).is_err());
     }
 
     #[test]
