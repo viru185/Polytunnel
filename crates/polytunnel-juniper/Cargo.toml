@@ -1,6 +1,6 @@
 [package]
 name = "polytunnel-juniper"
-version = "0.1.1"
+version = "0.2.0"
 description = "Juniper Network Connect for Polytunnel: web sign-in, the oNCP tunnel and its ESP keys."
 edition.workspace = true
 rust-version.workspace = true

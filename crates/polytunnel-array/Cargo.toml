@@ -1,6 +1,6 @@
 [package]
 name = "polytunnel-array"
-version = "0.1.1"
+version = "0.2.0"
 description = "Array Networks AG SSL VPN for Polytunnel: password sign-in, the tunnel's settings and its packet framing."
 edition.workspace = true
 rust-version.workspace = true
