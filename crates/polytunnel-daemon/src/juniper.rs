@@ -953,6 +953,13 @@ mod tests {
     /// use ESP, packets go both ways, and new keys from the server are taken.
     #[tokio::test]
     async fn esp_comes_up_carries_packets_and_takes_new_keys() {
+        // A lost packet fails the test instead of hanging it.
+        timeout(Duration::from_secs(30), esp_over_udp())
+            .await
+            .expect("the ESP exchange stalled");
+    }
+
+    async fn esp_over_udp() {
         let fake = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let offer = EspOffer {
             spi: Some([0, 0, 0x10, 0]),
@@ -988,18 +995,20 @@ mod tests {
         tokio::spawn(async move {
             let (mut out, mut inb) = (gw_out, gw_in);
             let mut buf = vec![0u8; 4096];
+            // Where the client sends from. Not `connect`ed: macOS refuses `send_to` on a
+            // connected UDP socket.
+            let mut peer = None;
             loop {
                 tokio::select! {
                     Some((o, i)) = keys_rx.recv() => {
                         // New keys: the next packet goes out with them.
                         (out, inb) = (o, i);
                         let sealed = out.seal(4, &ipv4_packet(20, 0x77)).unwrap();
-                        let to = fake.peer_addr().ok();
-                        if let Some(to) = to { fake.send_to(&sealed, to).await.unwrap(); }
+                        if let Some(to) = peer { fake.send_to(&sealed, to).await.unwrap(); }
                     }
                     received = fake.recv_from(&mut buf) => {
                         let Ok((n, from)) = received else { return };
-                        let _ = fake.connect(from).await;
+                        peer = Some(from);
                         let Ok((_, inner)) = inb.open(&buf[..n]) else { continue };
                         if inner == [0] {
                             let answer = out.seal(4, &[0]).unwrap();
