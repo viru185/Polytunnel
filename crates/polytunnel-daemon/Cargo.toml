@@ -30,6 +30,7 @@ polytunnel-forti.workspace = true
 polytunnel-gp.workspace = true
 polytunnel-http.workspace = true
 polytunnel-ike.workspace = true
+polytunnel-juniper.workspace = true
 polytunnel-net.workspace = true
 polytunnel-pulse.workspace = true
 ring.workspace = true

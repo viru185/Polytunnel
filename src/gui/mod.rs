@@ -26,8 +26,8 @@ use polytunnel_core::ipc::{KillSwitchSettings, Status};
 use polytunnel_core::pin::CertFingerprint;
 use polytunnel_core::profile::{
     AnyConnectProfile, EapMethodName, F5Profile, FortinetIpsecProfile, FortinetSslProfile,
-    GatewayPolicy, GlobalProtectProfile, IpsecTransport, ProbeMethod, Profile, Profiles,
-    PulseProfile, ZscalerProfile, normalize_server, valid_host,
+    GatewayPolicy, GlobalProtectProfile, IpsecTransport, JuniperProfile, ProbeMethod, Profile,
+    Profiles, PulseProfile, ZscalerProfile, normalize_server, valid_host,
 };
 use polytunnel_gp::rank::Ranking;
 use polytunnel_http::CertInfo;
@@ -177,6 +177,7 @@ enum Kind {
     Zscaler,
     F5,
     Pulse,
+    Juniper,
 }
 
 /// The profile form.
@@ -219,6 +220,9 @@ struct Editor {
     zs_base: ZscalerProfile,
     /// Pulse: keeps the role, which the form does not show.
     pulse_base: PulseProfile,
+    /// Like `ac_base`, for a Juniper profile (its trusted certificates also go through
+    /// `forti_base`).
+    jn_base: JuniperProfile,
     /// The connection settings (saved password, codes, certificates, network).
     opts: OptionsForm,
     error: Option<String>,
@@ -254,6 +258,7 @@ impl Editor {
             zs_base: ZscalerProfile::default(),
             f5_base: F5Profile::default(),
             pulse_base: PulseProfile::default(),
+            jn_base: JuniperProfile::default(),
             opts: OptionsForm::default(),
             error: None,
         }
@@ -366,6 +371,22 @@ impl Editor {
                 },
                 pulse_base: p.clone(),
                 ..Editor::new(Kind::Pulse)
+            },
+            Profile::Juniper(p) => Editor {
+                original: Some(name.to_string()),
+                name: name.to_string(),
+                server: p.server.clone(),
+                username: text(&p.username),
+                realm: text(&p.realm),
+                backups: p.backup_servers.clone(),
+                server_cert: p.server_cert.map(|c| c.to_string()).unwrap_or_default(),
+                forti_base: FortinetSslProfile {
+                    server_cert: p.server_cert,
+                    trusted_certs: p.trusted_certs.clone(),
+                    ..FortinetSslProfile::default()
+                },
+                jn_base: p.clone(),
+                ..Editor::new(Kind::Juniper)
             },
         }
     }
@@ -498,6 +519,22 @@ impl Editor {
                 },
                 trusted_certs: self.forti_base.trusted_certs.clone(),
                 ..self.pulse_base.clone()
+            }),
+            Kind::Juniper => Profile::Juniper(JuniperProfile {
+                options,
+                server: self.server.trim().to_string(),
+                backup_servers: backups,
+                username: opt(&self.username),
+                realm: opt(&self.realm),
+                server_cert: match self.server_cert.trim() {
+                    "" => None,
+                    pin => Some(
+                        pin.parse()
+                            .map_err(|e| format!("Server certificate: {e}."))?,
+                    ),
+                },
+                trusted_certs: self.forti_base.trusted_certs.clone(),
+                ..self.jn_base.clone()
             }),
             Kind::FortinetIpsec => {
                 let group: u16 = self
@@ -1038,6 +1075,7 @@ impl App {
                     "edit-ac" => "Campus",
                     "edit-f5" => "Edge",
                     "edit-pulse" => "HQ",
+                    "edit-juniper" => "Uni",
                     _ => "Office",
                 };
                 if let Some(profile) = app.profiles.get(name).cloned() {
@@ -1613,6 +1651,7 @@ impl App {
                 Profile::Zscaler(p) => p.pac_url.clone(),
                 Profile::F5(p) => p.server.clone(),
                 Profile::Pulse(p) => p.server.clone(),
+                Profile::Juniper(p) => p.server.clone(),
             };
             (p.kind().to_string(), server.trim().to_ascii_lowercase())
         };
@@ -1901,9 +1940,8 @@ fn debug_pages() -> Option<Vec<Page>> {
         "profiles" => Page::Profiles,
         "add" => Page::AddIntegration,
         "add-type" => Page::AddType(1),
-        "edit" | "edit-ssl" | "edit-gp" | "edit-ipsec" | "edit-ac" | "edit-f5" | "edit-pulse" => {
-            Page::Edit
-        }
+        "edit" | "edit-ssl" | "edit-gp" | "edit-ipsec" | "edit-ac" | "edit-f5" | "edit-pulse"
+        | "edit-juniper" => Page::Edit,
         "gateways" => Page::Gateways("Work".into()),
         "gateway-order" => Page::GatewayOrder("Office".into()),
         "import" => Page::Import,
@@ -2014,6 +2052,11 @@ domain = "Staff"
 type = "pulse"
 server = "https://sslvpn.example.org/staff"
 realm = "Employees"
+
+[profile.Uni]
+type = "juniper"
+server = "nc.example.org"
+realm = "Staff"
 
 [profile."Customer A"]
 type = "fortinet-ssl"
@@ -2604,7 +2647,7 @@ mod tests {
 
     #[test]
     fn many_screenshot_profiles_parse() {
-        assert_eq!(sample_profiles_from(true).profiles.len(), 13);
+        assert_eq!(sample_profiles_from(true).profiles.len(), 14);
     }
 
     #[test]

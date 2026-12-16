@@ -2,7 +2,7 @@
 //!
 //! * [`OutboundSa::seal`] wraps an IP packet; [`InboundSa::open`] checks and unwraps one.
 //! * Ciphers: AES-CBC (RFC 3602) with HMAC-SHA1-96 / SHA-256-128 / SHA-384-192 /
-//!   SHA-512-256 (RFC 2404, 4868) or HMAC-MD5-96 (RFC 2403, Pulse Connect Secure), or AES-GCM
+//!   SHA-512-256 (RFC 2404, 4868) or HMAC-MD5-96 (RFC 2403, for Pulse and Juniper), or AES-GCM
 //!   with a 16-byte ICV (RFC 4106).
 //! * [`replay::ReplayWindow`] rejects replayed and too-old packets (RFC 4303 §3.4.3).
 //! * [`udp`] handles UDP encapsulation (RFC 3948): keepalives and the non-ESP marker.
@@ -86,7 +86,7 @@ pub enum Integrity {
     HmacSha256_128,
     HmacSha384_192,
     HmacSha512_256,
-    /// RFC 2403; only Pulse Connect Secure servers still offer it.
+    /// RFC 2403. Only for servers that still choose it (Pulse Connect Secure, Juniper).
     HmacMd5_96,
 }
 
@@ -549,15 +549,31 @@ mod tests {
         assert_eq!(Integrity::HmacSha256_128.icv_len(), 16);
     }
 
-    /// RFC 2202, test case 1: the HMAC-MD5 primitive, cut to 96 bits as RFC 2403 says.
+    /// RFC 2202, HMAC-MD5 test cases 1, 2 and 6, and the 96-bit cut of RFC 2403.
     #[test]
     fn rfc2202_hmac_md5() {
-        let mut m = <Hmac<md5::Md5> as KeyInit>::new_from_slice(&[0x0b; 16]).unwrap();
-        m.update(b"Hi There");
-        assert_eq!(
-            m.finalize().into_bytes()[..].to_vec(),
-            hex("9294727a3638bb1c13f48ef8158bfc9d")
-        );
+        let cases: [(Vec<u8>, &[u8], &str); 3] = [
+            (
+                vec![0x0b; 16],
+                b"Hi There",
+                "9294727a3638bb1c13f48ef8158bfc9d",
+            ),
+            (
+                b"Jefe".to_vec(),
+                b"what do ya want for nothing?",
+                "750c783e6ab0b503eaa86e310a5db738",
+            ),
+            (
+                vec![0xaa; 80],
+                b"Test Using Larger Than Block-Size Key - Hash Key First",
+                "6b1ab7fe4bd7bf8f0b62e6ce61b9d0cd",
+            ),
+        ];
+        for (key, data, digest) in cases {
+            let mut m = <Hmac<md5::Md5> as KeyInit>::new_from_slice(&key).unwrap();
+            m.update(data);
+            assert_eq!(m.finalize().into_bytes()[..].to_vec(), hex(digest));
+        }
         let keys = Keys::new(
             Cipher::AesCbc(vec![0; 16]),
             Integrity::HmacMd5_96,
@@ -598,6 +614,10 @@ mod tests {
             (
                 "cbc128-md5",
                 Keys::new(Cipher::AesCbc(k(16)), Integrity::HmacMd5_96, k(16)).unwrap(),
+            ),
+            (
+                "cbc256-md5",
+                Keys::new(Cipher::AesCbc(k(32)), Integrity::HmacMd5_96, k(16)).unwrap(),
             ),
             (
                 "gcm128",

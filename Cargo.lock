@@ -3844,6 +3844,7 @@ dependencies = [
  "polytunnel-forti",
  "polytunnel-gp",
  "polytunnel-http",
+ "polytunnel-juniper",
  "polytunnel-pulse",
  "rcgen",
  "rpassword",
@@ -3903,6 +3904,7 @@ dependencies = [
  "polytunnel-gp",
  "polytunnel-http",
  "polytunnel-ike",
+ "polytunnel-juniper",
  "polytunnel-net",
  "polytunnel-pulse",
  "ring",
@@ -4006,6 +4008,18 @@ dependencies = [
  "sha1",
  "sha2",
  "subtle",
+ "zeroize",
+]
+
+[[package]]
+name = "polytunnel-juniper"
+version = "0.1.1"
+dependencies = [
+ "getrandom 0.4.3",
+ "polytunnel-core",
+ "polytunnel-http",
+ "rcgen",
+ "rustls",
  "zeroize",
 ]
 

@@ -61,6 +61,10 @@ pub fn trust_certificate(
             p.trusted_certs.insert(gateway.to_string(), fingerprint);
             Ok(())
         }
+        Some(Profile::Juniper(p)) => {
+            p.trusted_certs.insert(gateway.to_string(), fingerprint);
+            Ok(())
+        }
         Some(_) => Err(format!("'{name}' does not keep trusted certificates")),
         None => Err(format!("there is no profile '{name}'")),
     }
@@ -210,6 +214,21 @@ mod tests {
         assert!(matches!(
             profiles.get("office"),
             Some(Profile::Pulse(p)) if p.trusted_cert("vpn.example.com:8443") == Some(pin)
+        ));
+    }
+
+    #[test]
+    fn juniper_profiles_take_always_trust_too() {
+        let mut profiles = Profiles::default();
+        profiles.profiles.insert(
+            "campus".into(),
+            Profile::Juniper(polytunnel_core::profile::JuniperProfile::default()),
+        );
+        let pin: CertFingerprint = "a1".repeat(32).parse().unwrap();
+        trust_certificate(&mut profiles, "campus", "nc.example.org:443", pin).unwrap();
+        assert!(matches!(
+            profiles.get("campus"),
+            Some(Profile::Juniper(p)) if p.trusted_cert("nc.example.org:443") == Some(pin)
         ));
     }
 }
