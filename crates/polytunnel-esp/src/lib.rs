@@ -2,7 +2,8 @@
 //!
 //! * [`OutboundSa::seal`] wraps an IP packet; [`InboundSa::open`] checks and unwraps one.
 //! * Ciphers: AES-CBC (RFC 3602) with HMAC-SHA1-96 / SHA-256-128 / SHA-384-192 /
-//!   SHA-512-256 (RFC 2404, 4868), or AES-GCM with a 16-byte ICV (RFC 4106).
+//!   SHA-512-256 (RFC 2404, 4868) or HMAC-MD5-96 (RFC 2403, Pulse Connect Secure), or AES-GCM
+//!   with a 16-byte ICV (RFC 4106).
 //! * [`replay::ReplayWindow`] rejects replayed and too-old packets (RFC 4303 §3.4.3).
 //! * [`udp`] handles UDP encapsulation (RFC 3948): keepalives and the non-ESP marker.
 //!
@@ -85,6 +86,8 @@ pub enum Integrity {
     HmacSha256_128,
     HmacSha384_192,
     HmacSha512_256,
+    /// RFC 2403; only Pulse Connect Secure servers still offer it.
+    HmacMd5_96,
 }
 
 impl Integrity {
@@ -96,6 +99,7 @@ impl Integrity {
             Integrity::HmacSha256_128 => 16,
             Integrity::HmacSha384_192 => 24,
             Integrity::HmacSha512_256 => 32,
+            Integrity::HmacMd5_96 => 12,
         }
     }
 
@@ -107,6 +111,7 @@ impl Integrity {
             Integrity::HmacSha256_128 => 32,
             Integrity::HmacSha384_192 => 48,
             Integrity::HmacSha512_256 => 64,
+            Integrity::HmacMd5_96 => 16,
         }
     }
 }
@@ -181,6 +186,7 @@ impl Keys {
             Integrity::HmacSha256_128 => mac::<Hmac<sha2::Sha256>>(&self.auth_key, data, len),
             Integrity::HmacSha384_192 => mac::<Hmac<sha2::Sha384>>(&self.auth_key, data, len),
             Integrity::HmacSha512_256 => mac::<Hmac<sha2::Sha512>>(&self.auth_key, data, len),
+            Integrity::HmacMd5_96 => mac::<Hmac<md5::Md5>>(&self.auth_key, data, len),
         }
     }
 }
@@ -543,6 +549,24 @@ mod tests {
         assert_eq!(Integrity::HmacSha256_128.icv_len(), 16);
     }
 
+    /// RFC 2202, test case 1: the HMAC-MD5 primitive, cut to 96 bits as RFC 2403 says.
+    #[test]
+    fn rfc2202_hmac_md5() {
+        let mut m = <Hmac<md5::Md5> as KeyInit>::new_from_slice(&[0x0b; 16]).unwrap();
+        m.update(b"Hi There");
+        assert_eq!(
+            m.finalize().into_bytes()[..].to_vec(),
+            hex("9294727a3638bb1c13f48ef8158bfc9d")
+        );
+        let keys = Keys::new(
+            Cipher::AesCbc(vec![0; 16]),
+            Integrity::HmacMd5_96,
+            vec![0x0b; 16],
+        )
+        .unwrap();
+        assert_eq!(keys.icv(b"Hi There"), hex("9294727a3638bb1c13f48ef8"));
+    }
+
     /// AES-128-GCM, McGrew & Viega test case 2 (zero key, zero nonce, one zero block).
     #[test]
     fn gcm_known_answer() {
@@ -570,6 +594,10 @@ mod tests {
             (
                 "cbc256-sha512",
                 Keys::new(Cipher::AesCbc(k(32)), Integrity::HmacSha512_256, k(64)).unwrap(),
+            ),
+            (
+                "cbc128-md5",
+                Keys::new(Cipher::AesCbc(k(16)), Integrity::HmacMd5_96, k(16)).unwrap(),
             ),
             (
                 "gcm128",

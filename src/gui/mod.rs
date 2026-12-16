@@ -27,7 +27,7 @@ use polytunnel_core::pin::CertFingerprint;
 use polytunnel_core::profile::{
     AnyConnectProfile, EapMethodName, F5Profile, FortinetIpsecProfile, FortinetSslProfile,
     GatewayPolicy, GlobalProtectProfile, IpsecTransport, ProbeMethod, Profile, Profiles,
-    ZscalerProfile, normalize_server, valid_host,
+    PulseProfile, ZscalerProfile, normalize_server, valid_host,
 };
 use polytunnel_gp::rank::Ranking;
 use polytunnel_http::CertInfo;
@@ -165,6 +165,7 @@ enum Kind {
     AnyConnect,
     Zscaler,
     F5,
+    Pulse,
 }
 
 /// The profile form.
@@ -205,6 +206,8 @@ struct Editor {
     /// Zscaler: the profile being edited (`server` holds its PAC address and `realm` its
     /// sign-in page).
     zs_base: ZscalerProfile,
+    /// Pulse: keeps the role, which the form does not show.
+    pulse_base: PulseProfile,
     /// The connection settings (saved password, codes, certificates, network).
     opts: OptionsForm,
     error: Option<String>,
@@ -239,6 +242,7 @@ impl Editor {
             ac_base: AnyConnectProfile::default(),
             zs_base: ZscalerProfile::default(),
             f5_base: F5Profile::default(),
+            pulse_base: PulseProfile::default(),
             opts: OptionsForm::default(),
             error: None,
         }
@@ -335,6 +339,22 @@ impl Editor {
                 },
                 f5_base: p.clone(),
                 ..Editor::new(Kind::F5)
+            },
+            Profile::Pulse(p) => Editor {
+                original: Some(name.to_string()),
+                name: name.to_string(),
+                server: p.server.clone(),
+                username: text(&p.username),
+                realm: text(&p.realm),
+                backups: p.backup_servers.clone(),
+                server_cert: p.server_cert.map(|c| c.to_string()).unwrap_or_default(),
+                forti_base: FortinetSslProfile {
+                    server_cert: p.server_cert,
+                    trusted_certs: p.trusted_certs.clone(),
+                    ..FortinetSslProfile::default()
+                },
+                pulse_base: p.clone(),
+                ..Editor::new(Kind::Pulse)
             },
         }
     }
@@ -451,6 +471,22 @@ impl Editor {
                 },
                 trusted_certs: self.forti_base.trusted_certs.clone(),
                 ..self.f5_base.clone()
+            }),
+            Kind::Pulse => Profile::Pulse(PulseProfile {
+                options,
+                server: self.server.trim().to_string(),
+                backup_servers: backups,
+                username: opt(&self.username),
+                realm: opt(&self.realm),
+                server_cert: match self.server_cert.trim() {
+                    "" => None,
+                    pin => Some(
+                        pin.parse()
+                            .map_err(|e| format!("Server certificate: {e}."))?,
+                    ),
+                },
+                trusted_certs: self.forti_base.trusted_certs.clone(),
+                ..self.pulse_base.clone()
             }),
             Kind::FortinetIpsec => {
                 let group: u16 = self
@@ -989,6 +1025,8 @@ impl App {
                     "edit-gp" => "Work",
                     "edit-ipsec" => "Lab",
                     "edit-ac" => "Campus",
+                    "edit-f5" => "Edge",
+                    "edit-pulse" => "HQ",
                     _ => "Office",
                 };
                 if let Some(profile) = app.profiles.get(name).cloned() {
@@ -1563,6 +1601,7 @@ impl App {
                 Profile::AnyConnect(p) => p.server.clone(),
                 Profile::Zscaler(p) => p.pac_url.clone(),
                 Profile::F5(p) => p.server.clone(),
+                Profile::Pulse(p) => p.server.clone(),
             };
             (p.kind().to_string(), server.trim().to_ascii_lowercase())
         };
@@ -1851,7 +1890,9 @@ fn debug_pages() -> Option<Vec<Page>> {
         "profiles" => Page::Profiles,
         "add" => Page::AddIntegration,
         "add-type" => Page::AddType(1),
-        "edit" | "edit-ssl" | "edit-gp" | "edit-ipsec" | "edit-ac" => Page::Edit,
+        "edit" | "edit-ssl" | "edit-gp" | "edit-ipsec" | "edit-ac" | "edit-f5" | "edit-pulse" => {
+            Page::Edit
+        }
         "gateways" => Page::Gateways("Work".into()),
         "gateway-order" => Page::GatewayOrder("Office".into()),
         "import" => Page::Import,
@@ -1897,8 +1938,8 @@ fn debug_appearance() -> Option<prefs::Appearance> {
     }
 }
 
-/// Made-up profiles for screenshots (example addresses only); `POLYTUNNEL_SAMPLE=many` adds six
-/// more, to show a long list.
+/// Made-up profiles for screenshots (example addresses only); `POLYTUNNEL_SAMPLE=many` adds
+/// more, to show a long list and the other profile types.
 fn sample_profiles() -> Profiles {
     sample_profiles_from(std::env::var("POLYTUNNEL_SAMPLE").as_deref() == Ok("many"))
 }
@@ -1951,6 +1992,17 @@ type = "anyconnect"
 server = "vpn.example.edu"
 username = "a.user"
 group = "Staff"
+
+[profile.Edge]
+type = "f5"
+server = "access.example.net"
+username = "a.user"
+domain = "Staff"
+
+[profile.HQ]
+type = "pulse"
+server = "https://sslvpn.example.org/staff"
+realm = "Employees"
 
 [profile."Customer A"]
 type = "fortinet-ssl"
@@ -2541,7 +2593,7 @@ mod tests {
 
     #[test]
     fn many_screenshot_profiles_parse() {
-        assert_eq!(sample_profiles_from(true).profiles.len(), 11);
+        assert_eq!(sample_profiles_from(true).profiles.len(), 13);
     }
 
     #[test]

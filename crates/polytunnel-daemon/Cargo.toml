@@ -31,6 +31,7 @@ polytunnel-gp.workspace = true
 polytunnel-http.workspace = true
 polytunnel-ike.workspace = true
 polytunnel-net.workspace = true
+polytunnel-pulse.workspace = true
 ring.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -54,6 +55,7 @@ windows-sys = { workspace = true, features = [
 libc.workspace = true
 
 [dev-dependencies]
+polytunnel-pulse = { workspace = true, features = ["fake-server"] }
 tokio = { workspace = true, features = ["test-util"] }
 
 [lints]

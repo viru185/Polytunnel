@@ -1,8 +1,9 @@
 # Polytunnel
 
 A lightweight, cross-platform VPN client written in Rust for **Palo Alto GlobalProtect**,
-**Fortinet** (SSL VPN and IPsec), **Cisco AnyConnect** (and OpenConnect's ocserv) and
-**F5 BIG-IP**, with native single sign-on and automatic best-gateway selection.
+**Fortinet** (SSL VPN and IPsec), **Cisco AnyConnect** (and OpenConnect's ocserv),
+**F5 BIG-IP** and **Pulse Connect Secure** (Ivanti Connect Secure), with native single sign-on
+and automatic best-gateway selection.
 
 > **Status: early development.** Nothing here is ready for daily use yet. Follow the
 > [milestones](#roadmap) below.
@@ -27,6 +28,8 @@ picture. Polytunnel aims to be one small app that handles:
   connected ([notes](docs/protocols/zscaler.md)).
 - **F5 BIG-IP** (APM network access): password, domain and two-factor sign-in, and the TLS
   tunnel ([protocol notes](docs/protocols/f5.md)). Single sign-on and DTLS are not done yet.
+- **Pulse Connect Secure** (Ivanti Connect Secure): password, realm, role and two-factor
+  sign-in, the TLS tunnel and ESP over UDP ([protocol notes](docs/protocols/pulse.md)).
 - **Fortinet dial-up IPsec**: IKEv1 (aggressive mode, pre-shared key + XAuth, mode-config,
   NAT traversal, dead-peer detection), then IKEv2 with EAP and IPsec over TCP.
 - **Pure Rust tunnels**: no openconnect, no extra runtimes. A tiny tray process, a window that
@@ -138,6 +141,13 @@ backup-servers = ["vpn2.example.com"]
 username = "me"
 domain = "Staff"                  # optional: the domain chosen at sign-in
 resource = "/Common/staff_vpn"    # optional: the network access (default: the first one)
+
+[profile.campus]
+type = "pulse"
+server = "vpn.example.edu"        # or "vpn.example.edu/staff" for a realm's sign-in URL
+username = "me"
+realm = "Staff"                   # optional: the realm chosen at sign-in
+role = "Engineers"                # optional: the role chosen at sign-in
 ```
 
 GlobalProtect profiles also accept `preferred-gateway = "<name>"`,
@@ -157,6 +167,7 @@ polytunnel connect office        # Fortinet SSL VPN: password (+ code), PPP tunn
 polytunnel connect office-ipsec  # Fortinet IPsec: pre-shared key, password (+ code)
 polytunnel connect lab           # Cisco AnyConnect: password (+ code), TLS and DTLS tunnel
 polytunnel connect branch        # F5 BIG-IP: password (+ code), PPP tunnel up
+polytunnel connect campus        # Pulse Connect Secure: password (+ code), TLS and ESP tunnel
 polytunnel status
 polytunnel disconnect
 ```
@@ -281,6 +292,7 @@ crates/polytunnel-gp       GlobalProtect login (pre-login, SAML callback, portal
 crates/polytunnel-forti    Fortinet SSL VPN login
 crates/polytunnel-anyconnect  Cisco AnyConnect sign-in, CSTP framing and DTLS 1.2 resumption
 crates/polytunnel-f5       F5 BIG-IP sign-in, resource settings, PPP framing and IPv6CP
+crates/polytunnel-pulse    Pulse Connect Secure sign-in (IF-T/TLS, EAP) and tunnel settings
 crates/polytunnel-daemon   `polytunnel-daemon`: privileged background service
 xtask                      repository tasks (`cargo xtask lint-fixtures`)
 docs/                      architecture notes, decision records, protocol notes

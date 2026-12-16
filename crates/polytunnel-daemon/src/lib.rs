@@ -21,6 +21,7 @@ pub mod manager;
 pub mod packets;
 pub mod paths;
 pub mod posture;
+pub mod pulse;
 pub mod service;
 pub mod trace;
 pub mod update;

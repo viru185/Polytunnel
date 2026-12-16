@@ -16,7 +16,7 @@ use polytunnel_core::options::{ConnectionOptions, OtpKind, OtpToken};
 use polytunnel_core::pin::CertFingerprint;
 use polytunnel_core::profile::{
     AnyConnectProfile, F5Profile, FortinetIpsecProfile, FortinetSslProfile, GlobalProtectProfile,
-    Profile, normalize_server,
+    Profile, PulseProfile, normalize_server,
 };
 use polytunnel_forti::FortiError;
 use polytunnel_gp::GpError;
@@ -188,6 +188,7 @@ fn run(
         Profile::AnyConnect(p) => login_anyconnect(name, p, events, &defaults, &secrets)?,
         Profile::Zscaler(_) => unreachable!("connected above"),
         Profile::F5(p) => login_f5(name, p, events, &defaults, &secrets)?,
+        Profile::Pulse(p) => login_pulse(name, p, events, &defaults, &secrets)?,
     };
     if cancel.load(Ordering::SeqCst) {
         return Err("cancelled".into());
@@ -1030,6 +1031,260 @@ impl polytunnel_f5::Prompter for F5Prompter<'_> {
             .zip(values)
             .map(|(i, v)| (i.name.clone(), v))
             .collect())
+    }
+
+    fn progress(&mut self, line: &str) {
+        self.events.progress(line.to_string());
+    }
+}
+
+fn login_pulse(
+    name: &str,
+    p: &PulseProfile,
+    events: &Notifier,
+    defaults: &ConnectionDefaults,
+    secrets: &SignIn,
+) -> Result<ipc::Connect, String> {
+    let first = normalize_server(&p.server).map_err(|e| e.to_string())?;
+    let bare_host = polytunnel_core::profile::host_of(&first);
+    let prepared = prepare(
+        name,
+        &bare_host,
+        &p.options,
+        defaults,
+        secrets.keychain,
+        events,
+    )?;
+    let client = crate::pulse::client_for(p, &prepared.options);
+    let mut net = crate::pulse::Network {
+        client: &client,
+        preset: crate::pulse::preset(p),
+        options: &prepared.options,
+    };
+    let mut prompter = PulsePrompter {
+        name,
+        events,
+        secrets,
+        username: p.username.clone().filter(|u| !u.trim().is_empty()),
+        password_sent: false,
+    };
+    let mut strict_refusal: Option<String> = None;
+    let outcome = crate::pulse::login_any(
+        p,
+        &mut net,
+        &mut |line| events.progress(line),
+        &mut |gateway, info, previous| {
+            if defaults.strict_certificates {
+                strict_refusal = Some(format!(
+                    "the certificate of {gateway} is not trusted, and Settings > Only trust \
+                     known certificates is on"
+                ));
+                return Trust::Cancel;
+            }
+            let (reply, answer) = mpsc::channel();
+            events.send(Event::Prompt(Prompt::Certificate {
+                server: gateway.to_string(),
+                info: Box::new(info.clone()),
+                previous,
+                reply,
+            }));
+            answer.recv().unwrap_or(Trust::Cancel)
+        },
+        &mut prompter,
+    );
+    for (gateway, fingerprint) in outcome.always {
+        events.send(Event::TrustCertificate {
+            profile: name.to_string(),
+            gateway,
+            fingerprint,
+        });
+    }
+    let login = outcome
+        .result
+        .map_err(|e| strict_refusal.take().unwrap_or(e))?;
+    Ok(crate::pulse::connect_request(
+        name.to_string(),
+        login,
+        &client,
+        &prepared,
+    ))
+}
+
+/// Answers Pulse sign-in questions in the window: username and password in the sign-in
+/// dialog (or the saved password), a code from the saved token or the code dialog, and the
+/// realm, role or session to end in a dialog that lists them.
+struct PulsePrompter<'a> {
+    name: &'a str,
+    events: &'a Notifier,
+    secrets: &'a SignIn<'a>,
+    username: Option<String>,
+    /// The first password went in during this sign-in.
+    password_sent: bool,
+}
+
+impl PulsePrompter<'_> {
+    /// One dialog with these fields; `None` when the user cancels.
+    fn fields(
+        &self,
+        title: &str,
+        message: String,
+        fields: Vec<(String, bool)>,
+    ) -> Option<Vec<Secret>> {
+        let (reply, answer) = mpsc::channel();
+        self.events.send(Event::Prompt(Prompt::Fields {
+            title: title.into(),
+            message,
+            fields,
+            reply,
+        }));
+        answer.recv().ok().flatten()
+    }
+}
+
+impl polytunnel_pulse::Prompter for PulsePrompter<'_> {
+    fn ask(
+        &mut self,
+        question: &polytunnel_pulse::Question,
+    ) -> Result<polytunnel_pulse::Answer, polytunnel_pulse::PulseError> {
+        use polytunnel_pulse::{Answer, PulseError, Question};
+        let cancelled = || PulseError::Cancelled;
+        match question {
+            Question::Realm { choices } | Question::Role { choices } => {
+                let (title, what) = match question {
+                    Question::Realm { .. } => ("Choose a realm", "realm"),
+                    _ => ("Choose a role", "role"),
+                };
+                let message = format!(
+                    "{}\nType its number or name.",
+                    crate::pulse::choices_text(what, choices)
+                );
+                let label = if what == "realm" { "Realm" } else { "Role" };
+                let values = self
+                    .fields(title, message, vec![(label.into(), false)])
+                    .ok_or_else(cancelled)?;
+                let value = values.first().map(|v| v.expose().trim().to_string());
+                value
+                    .filter(|v| !v.is_empty())
+                    .map(Answer::Choice)
+                    .ok_or_else(cancelled)
+            }
+            Question::Session { sessions } => {
+                let values = self
+                    .fields(
+                        "Too many sessions",
+                        crate::pulse::sessions_text(sessions),
+                        vec![("Session number".into(), false)],
+                    )
+                    .ok_or_else(cancelled)?;
+                let typed = values.first().map(|v| v.expose().to_string());
+                let typed = typed.unwrap_or_default();
+                crate::pulse::pick_session(sessions, &typed)
+                    .map(Answer::EndSession)
+                    .ok_or_else(|| {
+                        PulseError::AuthFailed(format!("there is no session {}", typed.trim()))
+                    })
+            }
+            Question::Password(c) if !c.second => {
+                let turned_down = c.retry && self.password_sent;
+                let message = if turned_down {
+                    Some(self.secrets.rejected())
+                } else {
+                    c.message.clone()
+                };
+                let saved = if turned_down {
+                    None
+                } else {
+                    self.secrets.saved_for(self.username.as_deref())
+                };
+                self.password_sent = true;
+                let title = format!("Sign in to {}", self.name);
+                if !c.username {
+                    // The server knows who: only the password.
+                    let secret = match saved {
+                        Some((_, password)) => password,
+                        None => ask_hidden(
+                            self.events,
+                            title,
+                            // Only the sign-in dialog marks a rejection with "!".
+                            message.map_or_else(
+                                || c.secret_label.clone(),
+                                |m| m.trim_start_matches('!').to_string(),
+                            ),
+                        )
+                        .ok_or_else(cancelled)?,
+                    };
+                    return Ok(Answer::Login {
+                        username: None,
+                        secret,
+                    });
+                }
+                let (username, secret) = match saved {
+                    Some(login) => login,
+                    None => self
+                        .secrets
+                        .ask(
+                            title,
+                            message,
+                            (&c.username_label, &c.secret_label),
+                            self.username.clone(),
+                        )
+                        .ok_or_else(cancelled)?,
+                };
+                self.username = Some(username.clone());
+                Ok(Answer::Login {
+                    username: Some(username),
+                    secret,
+                })
+            }
+            // A code, or the second password of a two-step sign-in.
+            Question::Password(c) | Question::Code(c) => {
+                if c.username {
+                    let message = c
+                        .message
+                        .clone()
+                        .unwrap_or_else(|| "The server asks for a second sign-in.".into());
+                    let values = self
+                        .fields(
+                            "Second sign-in",
+                            message,
+                            vec![
+                                (c.username_label.clone(), false),
+                                (c.secret_label.clone(), true),
+                            ],
+                        )
+                        .ok_or_else(cancelled)?;
+                    let mut values = values.into_iter();
+                    let (Some(username), Some(secret)) = (values.next(), values.next()) else {
+                        return Err(cancelled());
+                    };
+                    return Ok(Answer::Login {
+                        username: Some(username.expose().trim().to_string()),
+                        secret,
+                    });
+                }
+                if !c.retry
+                    && let Some(code) = self.secrets.code()
+                {
+                    self.events
+                        .progress("Answering the code question with the saved token...");
+                    return Ok(Answer::Login {
+                        username: None,
+                        secret: code,
+                    });
+                }
+                let text = match (&c.message, c.retry) {
+                    (_, true) => "That code wasn't accepted. Enter a new one.".to_string(),
+                    (Some(m), false) => m.clone(),
+                    (None, false) => c.secret_label.clone(),
+                };
+                let secret = ask_hidden(self.events, "Verification code".into(), text)
+                    .ok_or_else(cancelled)?;
+                Ok(Answer::Login {
+                    username: None,
+                    secret,
+                })
+            }
+        }
     }
 
     fn progress(&mut self, line: &str) {
