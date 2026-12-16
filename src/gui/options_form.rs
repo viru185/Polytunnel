@@ -59,6 +59,12 @@ pub fn caps(kind: Kind) -> Caps {
             server_ip: false,
             hostname: false,
         },
+        Kind::F5 => Caps {
+            udp: false,
+            tls: true,
+            server_ip: true,
+            hostname: true,
+        },
     }
 }
 

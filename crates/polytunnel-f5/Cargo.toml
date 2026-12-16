@@ -1,0 +1,23 @@
+[package]
+name = "polytunnel-f5"
+version = "0.1.1"
+description = "F5 BIG-IP SSL VPN for Polytunnel: web sign-in, network access resources and PPP framing."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+base64.workspace = true
+form_urlencoded.workspace = true
+polytunnel-core.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+polytunnel-http.workspace = true
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+rustls.workspace = true
+
+[lints]
+workspace = true

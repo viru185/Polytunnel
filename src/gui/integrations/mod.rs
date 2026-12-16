@@ -5,6 +5,7 @@
 //! `docs/adding-an-integration.md`.
 
 mod anyconnect;
+mod f5;
 mod fortinet;
 mod globalprotect;
 mod zscaler;
@@ -19,6 +20,7 @@ pub const ALL: &[&Integration] = &[
     &fortinet::INTEGRATION,
     &anyconnect::INTEGRATION,
     &zscaler::INTEGRATION,
+    &f5::INTEGRATION,
 ];
 
 /// One VPN integration (a vendor's family of connection types).
@@ -187,6 +189,7 @@ pub fn of(profile: &Profile) -> (&'static Integration, &'static ConnType) {
         Profile::FortinetIpsec(p) => find(Kind::FortinetIpsec, crate::ipsec::ike_version(p) == 2),
         Profile::AnyConnect(_) => find(Kind::AnyConnect, false),
         Profile::Zscaler(_) => find(Kind::Zscaler, false),
+        Profile::F5(_) => find(Kind::F5, false),
     }
 }
 
@@ -199,6 +202,7 @@ pub fn servers(profile: &Profile) -> Vec<String> {
         Profile::AnyConnect(p) => p.servers(),
         // The PAC file's server.
         Profile::Zscaler(p) => vec![polytunnel_core::profile::host_of(&p.pac_url)],
+        Profile::F5(p) => p.servers(),
     }
 }
 

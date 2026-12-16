@@ -17,7 +17,7 @@ use crate::profile::{
     normalize_server, parse_ipv4_network, valid_host,
 };
 
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 
 /// Largest frame accepted in either direction (a connect request may carry a CA bundle and
 /// a client certificate).
@@ -90,6 +90,7 @@ pub enum Connect {
     FortinetSsl(Box<FortiConnect>),
     AnyConnect(Box<AnyConnectConnect>),
     FortinetIpsec(Box<IpsecConnect>),
+    F5(Box<F5Connect>),
 }
 
 /// Facts about the client the gateway expects with every request.
@@ -158,6 +159,27 @@ pub struct AnyConnectConnect {
     pub user_agent: String,
     /// Use DTLS (UDP) when the server offers it, with TLS as the fallback.
     pub allow_dtls: bool,
+    #[serde(default)]
+    pub options: TunnelOptions,
+}
+
+/// A signed-in F5 BIG-IP session to bring up.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct F5Connect {
+    pub profile: String,
+    /// `https://host[:port]` of the server that signed in.
+    pub server: String,
+    /// The session's cookies (`MRHSession=…; F5_ST=…`).
+    pub cookie: Secret,
+    /// The profile's trusted certificate for this server, if it names one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_cert: Option<crate::pin::CertFingerprint>,
+    /// The network access resource to connect (unset: the first the server lists).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
+    /// This computer's name, which the tunnel request carries.
+    pub computer: String,
     #[serde(default)]
     pub options: TunnelOptions,
 }
@@ -608,6 +630,22 @@ impl Connect {
                 )?;
                 ac.options.validate()
             }
+            Connect::F5(f5) => {
+                check(printable(&f5.profile, 128), "profile name")?;
+                check_server(&f5.server, "server")?;
+                check(
+                    !f5.cookie.is_empty() && printable(f5.cookie.expose(), 4096),
+                    "cookie",
+                )?;
+                if let Some(resource) = &f5.resource {
+                    check(
+                        !resource.trim().is_empty() && printable(resource, 256),
+                        "resource",
+                    )?;
+                }
+                check(no_controls(&f5.computer, 256), "computer name")?;
+                f5.options.validate()
+            }
         }
     }
 
@@ -617,6 +655,7 @@ impl Connect {
             Connect::FortinetSsl(f) => &f.profile,
             Connect::FortinetIpsec(c) => &c.profile,
             Connect::AnyConnect(c) => &c.profile,
+            Connect::F5(c) => &c.profile,
         }
     }
 }
@@ -834,6 +873,37 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<Connect>(&json).unwrap(),
             Connect::AnyConnect(Box::new(good))
+        );
+    }
+
+    #[test]
+    fn f5_requests_are_checked() {
+        let good = F5Connect {
+            profile: "branch".into(),
+            server: "https://vpn.example.com".into(),
+            cookie: Secret::new("MRHSession=FAKE01; F5_ST=1z1z1z1700000000z3600"),
+            server_cert: None,
+            resource: Some("/Common/staff_vpn".into()),
+            computer: "laptop".into(),
+            options: TunnelOptions::default(),
+        };
+        let check = |change: fn(&mut F5Connect)| {
+            let mut c = good.clone();
+            change(&mut c);
+            Connect::F5(Box::new(c)).validate()
+        };
+        assert_eq!(check(|_| {}), Ok(()));
+        assert_eq!(check(|c| c.resource = None), Ok(()));
+        assert!(check(|c| c.server = "https://vpn.example.com/path".into()).is_err());
+        assert!(check(|c| c.cookie = Secret::new("")).is_err());
+        assert!(check(|c| c.cookie = Secret::new("a\r\nX-Injected: 1")).is_err());
+        assert!(check(|c| c.resource = Some(" ".into())).is_err());
+        assert!(check(|c| c.computer = "line\nbreak".into()).is_err());
+        let json = serde_json::to_string(&Connect::F5(Box::new(good.clone()))).unwrap();
+        assert!(json.contains(r#""protocol":"f5""#), "{json}");
+        assert_eq!(
+            serde_json::from_str::<Connect>(&json).unwrap(),
+            Connect::F5(Box::new(good))
         );
     }
 

@@ -25,6 +25,7 @@ native-tls.workspace = true
 polytunnel-anyconnect.workspace = true
 polytunnel-core.workspace = true
 polytunnel-esp.workspace = true
+polytunnel-f5.workspace = true
 polytunnel-forti.workspace = true
 polytunnel-gp.workspace = true
 polytunnel-http.workspace = true

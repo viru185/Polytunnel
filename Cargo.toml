@@ -57,6 +57,7 @@ lexopt.workspace = true
 native-tls.workspace = true
 polytunnel-anyconnect.workspace = true
 polytunnel-core.workspace = true
+polytunnel-f5.workspace = true
 polytunnel-forti.workspace = true
 polytunnel-gp.workspace = true
 polytunnel-http.workspace = true
@@ -125,6 +126,7 @@ members = [
     "crates/polytunnel-core",
     "crates/polytunnel-daemon",
     "crates/polytunnel-esp",
+    "crates/polytunnel-f5",
     "crates/polytunnel-forti",
     "crates/polytunnel-gp",
     "crates/polytunnel-http",
@@ -157,6 +159,7 @@ repository = "https://github.com/viru185/Polytunnel"
 polytunnel-anyconnect = { path = "crates/polytunnel-anyconnect" }
 polytunnel-core = { path = "crates/polytunnel-core" }
 polytunnel-esp = { path = "crates/polytunnel-esp" }
+polytunnel-f5 = { path = "crates/polytunnel-f5" }
 polytunnel-forti = { path = "crates/polytunnel-forti" }
 polytunnel-gp = { path = "crates/polytunnel-gp" }
 polytunnel-http = { path = "crates/polytunnel-http" }

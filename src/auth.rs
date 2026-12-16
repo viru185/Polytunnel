@@ -7,8 +7,8 @@ use polytunnel_core::Secret;
 use polytunnel_core::ipc::TunnelOptions;
 use polytunnel_core::pin::CertFingerprint;
 use polytunnel_core::profile::{
-    AnyConnectProfile, FortinetSslProfile, GlobalProtectProfile, Profile, Profiles, gateway_key,
-    normalize_server,
+    AnyConnectProfile, F5Profile, FortinetSslProfile, GlobalProtectProfile, Profile, Profiles,
+    gateway_key, normalize_server,
 };
 use polytunnel_forti::FortiError;
 use polytunnel_forti::login::TokenChallenge;
@@ -45,6 +45,10 @@ pub fn run(args: &AuthArgs) -> i32 {
              'polytunnel connect <profile>' instead"
                 .into(),
         ),
+        Profile::F5(p) => {
+            let prepared = cli_prepare(args, &p.server, &p.options)?;
+            login_f5(&p, profile_name(args), &prepared)
+        }
         Profile::FortinetIpsec(_) => Err(
             "IPsec has no web login to hand to another client; connect with              'polytunnel connect <profile>' instead"
                 .into(),
@@ -173,6 +177,21 @@ pub(crate) fn resolve(args: &AuthArgs) -> Result<Profile, String> {
             {
                 return Err("Zscaler profiles take no options".into());
             }
+        }
+        Profile::F5(p) => {
+            if args.gateway.is_some()
+                || args.prefer.is_some()
+                || args.paste
+                || !args.browser
+                || args.embedded
+            {
+                return Err(
+                    "--gateway, --prefer, --paste and --no-browser are for GlobalProtect".into(),
+                );
+            }
+            override_with(&mut p.username, &args.user);
+            // --realm names the F5 domain.
+            override_with(&mut p.domain, &args.realm);
         }
     }
     Ok(profile)
@@ -850,6 +869,76 @@ fn login_anyconnect(
     })
 }
 
+/// Signs in to an F5 BIG-IP profile on the terminal; asks before trusting an unknown
+/// certificate, and saves it when told to.
+pub(crate) fn f5_login(
+    profile: &F5Profile,
+    saved_as: Option<&str>,
+    prepared: &Prepared,
+) -> Result<crate::f5::F5Login, String> {
+    let saves = profile.username.is_some() && profile.options.save_password;
+    let password = (saves && saved_as.is_some())
+        .then(|| saved_as.and_then(|n| keychain::load(&*keychain::native(), n, Item::Password)))
+        .flatten();
+    let mut prompter = crate::f5::TerminalPrompter {
+        username: profile.username.clone(),
+        password,
+        token: saved_token(saved_as, &profile.options),
+        password_sent: false,
+    };
+    let strict = connections::load_defaults().strict_certificates;
+    let mut refused = None;
+    let mut net = crate::f5::Network {
+        domain: profile.domain.as_deref().filter(|d| !d.trim().is_empty()),
+        options: &prepared.options,
+    };
+    let outcome = crate::f5::login_any(
+        profile,
+        &mut net,
+        &mut |line| eprintln!("{line}"),
+        &mut |gateway, info, previous| {
+            if strict {
+                refused = Some(format!(
+                    "the certificate of {gateway} is not trusted, and only known certificates \
+                     are trusted (strict-certificates in ui.toml)"
+                ));
+                return Trust::Cancel;
+            }
+            ask_trust(gateway, info, previous, saved_as, &mut refused)
+        },
+        &mut prompter,
+    );
+    if let Some(name) = saved_as {
+        for (gateway, pin) in &outcome.always {
+            match profiles_file::save_trusted_certificate(name, gateway, *pin) {
+                Ok(()) => eprintln!("Saved: '{name}' always trusts this certificate on {gateway}."),
+                Err(e) => eprintln!("polytunnel: could not save the certificate: {e}"),
+            }
+        }
+    }
+    outcome.result.map_err(|e| match refused {
+        Some(message) if e == CANCELLED => message,
+        _ => e,
+    })
+}
+
+fn login_f5(
+    profile: &F5Profile,
+    saved_as: Option<&str>,
+    prepared: &Prepared,
+) -> Result<LoginOutput, String> {
+    let login = f5_login(profile, saved_as, prepared)?;
+    Ok(LoginOutput {
+        protocol: "f5",
+        host: login.session.base,
+        os: None,
+        cookie: login.session.cookie,
+        username: profile.username.clone(),
+        gateway: None,
+        region: None,
+    })
+}
+
 /// `polytunnel profiles`: where the file is and what is in it.
 pub fn list_profiles() -> i32 {
     let Some(path) = paths::profiles_file() else {
@@ -868,6 +957,7 @@ pub fn list_profiles() -> i32 {
                         Profile::FortinetIpsec(p) => &p.server,
                         Profile::AnyConnect(p) => &p.server,
                         Profile::Zscaler(p) => &p.pac_url,
+                        Profile::F5(p) => &p.server,
                     };
                     println!("  {name:<20} {:<18} {target}", profile.kind());
                 }
