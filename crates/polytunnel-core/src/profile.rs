@@ -77,6 +77,9 @@ pub enum Profile {
     GlobalProtect(GlobalProtectProfile),
     FortinetSsl(FortinetSslProfile),
     FortinetIpsec(FortinetIpsecProfile),
+    /// Cisco AnyConnect, and the OpenConnect server (ocserv).
+    #[serde(rename = "anyconnect")]
+    AnyConnect(AnyConnectProfile),
 }
 
 impl Profile {
@@ -86,6 +89,7 @@ impl Profile {
             Profile::GlobalProtect(p) => &p.options,
             Profile::FortinetSsl(p) => &p.options,
             Profile::FortinetIpsec(p) => &p.options,
+            Profile::AnyConnect(p) => &p.options,
         }
     }
 
@@ -94,6 +98,7 @@ impl Profile {
             Profile::GlobalProtect(p) => &mut p.options,
             Profile::FortinetSsl(p) => &mut p.options,
             Profile::FortinetIpsec(p) => &mut p.options,
+            Profile::AnyConnect(p) => &mut p.options,
         }
     }
 
@@ -104,6 +109,7 @@ impl Profile {
             Profile::GlobalProtect(p) => &mut p.username,
             Profile::FortinetSsl(p) => &mut p.username,
             Profile::FortinetIpsec(p) => &mut p.username,
+            Profile::AnyConnect(p) => &mut p.username,
         };
         *slot = Some(username);
     }
@@ -113,6 +119,7 @@ impl Profile {
             Profile::GlobalProtect(p) => p.username.as_deref(),
             Profile::FortinetSsl(p) => p.username.as_deref(),
             Profile::FortinetIpsec(p) => p.username.as_deref(),
+            Profile::AnyConnect(p) => p.username.as_deref(),
         }
     }
 
@@ -121,6 +128,7 @@ impl Profile {
             Profile::GlobalProtect(_) => "GlobalProtect",
             Profile::FortinetSsl(_) => "Fortinet SSL VPN",
             Profile::FortinetIpsec(_) => "Fortinet IPsec",
+            Profile::AnyConnect(_) => "Cisco AnyConnect",
         }
     }
 }
@@ -218,17 +226,66 @@ impl FortinetSslProfile {
     /// The certificate trusted on one gateway (`host:port`, see [`gateway_key`]): its own
     /// entry in `trusted-certs`, else `server-cert`. `None`: the system decides.
     pub fn trusted_cert(&self, gateway: &str) -> Option<CertFingerprint> {
-        self.trusted_certs
-            .get(gateway)
-            .or_else(|| {
-                self.trusted_certs
-                    .iter()
-                    .find(|(key, _)| key.trim().eq_ignore_ascii_case(gateway))
-                    .map(|(_, pin)| pin)
-            })
-            .copied()
-            .or(self.server_cert)
+        trusted_in(&self.trusted_certs, self.server_cert, gateway)
     }
+}
+
+/// A Cisco AnyConnect (or ocserv) server.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct AnyConnectProfile {
+    /// Server address: `vpn.example.com`, `vpn.example.com:8443` or an `https://` URL, which
+    /// may end with a group's path (`https://vpn.example.com/staff`).
+    pub server: String,
+    /// More servers (same forms as `server`), tried in order when the ones before cannot be
+    /// reached.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub backup_servers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    /// The group (tunnel group) to sign in to. Unset: the server's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// Trust exactly this certificate (its SHA-256) on every server. Unset: the system
+    /// decides (or `trusted-certs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_cert: Option<CertFingerprint>,
+    /// Certificates trusted for single servers, by `host:port`: what "Always trust" saves.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub trusted_certs: BTreeMap<String, CertFingerprint>,
+    /// Shared connection settings (see [`crate::options`]).
+    #[serde(default, skip_serializing_if = "ConnectionOptions::is_empty")]
+    pub options: ConnectionOptions,
+}
+
+impl AnyConnectProfile {
+    /// Every server, in the order to try them.
+    pub fn servers(&self) -> Vec<String> {
+        gateway_list(&self.server, &self.backup_servers)
+    }
+
+    /// The certificate trusted on one server (`host:port`): its own entry in
+    /// `trusted-certs`, else `server-cert`. `None`: the system decides.
+    pub fn trusted_cert(&self, gateway: &str) -> Option<CertFingerprint> {
+        trusted_in(&self.trusted_certs, self.server_cert, gateway)
+    }
+}
+
+fn trusted_in(
+    certs: &BTreeMap<String, CertFingerprint>,
+    fallback: Option<CertFingerprint>,
+    gateway: &str,
+) -> Option<CertFingerprint> {
+    certs
+        .get(gateway)
+        .or_else(|| {
+            certs
+                .iter()
+                .find(|(key, _)| key.trim().eq_ignore_ascii_case(gateway))
+                .map(|(_, pin)| pin)
+        })
+        .copied()
+        .or(fallback)
 }
 
 /// The `trusted-certs` key of a gateway address (any form [`normalize_server`] takes):
@@ -699,6 +756,34 @@ server-cert = "{old}"
         );
         assert_eq!(gateway_key("198.51.100.4").unwrap(), "198.51.100.4:443");
         assert!(gateway_key("http://vpn.example.com").is_err());
+    }
+
+    #[test]
+    fn anyconnect_profiles() {
+        let text = r#"
+[profile.lab]
+type = "anyconnect"
+server = "https://vpn.example.com/staff"
+backup-servers = ["vpn2.example.com:8443"]
+username = "a.user"
+group = "Staff"
+trusted-certs = { "vpn2.example.com:8443" = "sha256:3f9a5c2e71d04b8e6a1c9f37b2e05d48c6a91f0e3b7d25a8e4c1f69b0d73a25e" }
+options = { save-password = true }
+"#;
+        let profiles = Profiles::parse(text).unwrap();
+        let Some(Profile::AnyConnect(lab)) = profiles.get("lab") else {
+            panic!("expected an AnyConnect profile");
+        };
+        assert_eq!(
+            lab.servers(),
+            ["https://vpn.example.com/staff", "vpn2.example.com:8443"]
+        );
+        assert_eq!(lab.group.as_deref(), Some("Staff"));
+        assert!(lab.trusted_cert("vpn2.example.com:8443").is_some());
+        assert!(lab.trusted_cert("vpn.example.com:443").is_none());
+        assert_eq!(profiles.get("lab").unwrap().kind(), "Cisco AnyConnect");
+        let again = Profiles::parse(&profiles.to_toml()).unwrap();
+        assert_eq!(again, profiles);
     }
 
     #[test]

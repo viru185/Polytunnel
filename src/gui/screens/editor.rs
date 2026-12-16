@@ -311,7 +311,7 @@ fn shown(editor: &Editor, id: FieldId) -> bool {
         FieldId::ClientCert | FieldId::CaCert | FieldId::Identity => {
             connection::shows_tls(editor.kind)
         }
-        FieldId::AddPin => editor.kind == Kind::FortinetSsl,
+        FieldId::AddPin => matches!(editor.kind, Kind::FortinetSsl | Kind::AnyConnect),
         _ => true,
     }
 }

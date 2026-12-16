@@ -2,6 +2,7 @@
 //!
 //! `main.rs` only collects the arguments and calls [`run`].
 
+pub mod anyconnect;
 pub mod applog;
 pub mod auth;
 pub mod author;

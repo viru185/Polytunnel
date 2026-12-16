@@ -46,6 +46,12 @@ pub fn caps(kind: Kind) -> Caps {
             server_ip: false,
             hostname: false,
         },
+        Kind::AnyConnect => Caps {
+            udp: true,
+            tls: true,
+            server_ip: true,
+            hostname: true,
+        },
     }
 }
 

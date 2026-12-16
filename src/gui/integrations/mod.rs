@@ -4,6 +4,7 @@
 //! file here plus one line in [`ALL`]; its connection side is listed in
 //! `docs/adding-an-integration.md`.
 
+mod anyconnect;
 mod fortinet;
 mod globalprotect;
 
@@ -12,7 +13,11 @@ use polytunnel_core::profile::Profile;
 use super::Kind;
 
 /// Every integration the window offers, in the order "Add a profile" lists them.
-pub const ALL: &[&Integration] = &[&globalprotect::INTEGRATION, &fortinet::INTEGRATION];
+pub const ALL: &[&Integration] = &[
+    &globalprotect::INTEGRATION,
+    &fortinet::INTEGRATION,
+    &anyconnect::INTEGRATION,
+];
 
 /// One VPN integration (a vendor's family of connection types).
 #[derive(Debug)]
@@ -176,6 +181,7 @@ pub fn of(profile: &Profile) -> (&'static Integration, &'static ConnType) {
         Profile::GlobalProtect(_) => find(Kind::GlobalProtect, false),
         Profile::FortinetSsl(_) => find(Kind::FortinetSsl, false),
         Profile::FortinetIpsec(p) => find(Kind::FortinetIpsec, crate::ipsec::ike_version(p) == 2),
+        Profile::AnyConnect(_) => find(Kind::AnyConnect, false),
     }
 }
 
@@ -185,6 +191,7 @@ pub fn servers(profile: &Profile) -> Vec<String> {
         Profile::GlobalProtect(p) => vec![p.portal.clone()],
         Profile::FortinetSsl(p) => p.servers(),
         Profile::FortinetIpsec(p) => p.servers(),
+        Profile::AnyConnect(p) => p.servers(),
     }
 }
 

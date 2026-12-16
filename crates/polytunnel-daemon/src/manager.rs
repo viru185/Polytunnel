@@ -170,6 +170,11 @@ impl Manager {
                 self.runtime
                     .spawn(crate::forti::run(*forti, run_status, stop_rx))
             }
+            Connect::AnyConnect(ac) => {
+                info!("connect request for profile '{profile}' (Cisco AnyConnect)");
+                self.runtime
+                    .spawn(crate::anyconnect::run(*ac, run_status, stop_rx))
+            }
             Connect::FortinetIpsec(c) => {
                 info!("connect request for profile '{profile}' (Fortinet IPsec)");
                 let (tx, rx) = mpsc::channel(4);

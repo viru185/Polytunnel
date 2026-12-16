@@ -7,7 +7,8 @@ use polytunnel_core::Secret;
 use polytunnel_core::ipc::TunnelOptions;
 use polytunnel_core::pin::CertFingerprint;
 use polytunnel_core::profile::{
-    FortinetSslProfile, GlobalProtectProfile, Profile, Profiles, gateway_key, normalize_server,
+    AnyConnectProfile, FortinetSslProfile, GlobalProtectProfile, Profile, Profiles, gateway_key,
+    normalize_server,
 };
 use polytunnel_forti::FortiError;
 use polytunnel_forti::login::TokenChallenge;
@@ -34,6 +35,10 @@ pub fn run(args: &AuthArgs) -> i32 {
         Profile::FortinetSsl(p) => {
             let prepared = cli_prepare(args, &p.server, &p.options)?;
             login_fortinet(&p, profile_name(args), &prepared)
+        }
+        Profile::AnyConnect(p) => {
+            let prepared = cli_prepare(args, &p.server, &p.options)?;
+            login_anyconnect(&p, profile_name(args), &prepared)
         }
         Profile::FortinetIpsec(_) => Err(
             "IPsec has no web login to hand to another client; connect with              'polytunnel connect <profile>' instead"
@@ -136,6 +141,21 @@ pub(crate) fn resolve(args: &AuthArgs) -> Result<Profile, String> {
                 return Err("IPsec profiles only take --user".into());
             }
             override_with(&mut p.username, &args.user);
+        }
+        Profile::AnyConnect(p) => {
+            if args.gateway.is_some()
+                || args.prefer.is_some()
+                || args.paste
+                || !args.browser
+                || args.embedded
+            {
+                return Err(
+                    "--gateway, --prefer, --paste and --no-browser are for GlobalProtect".into(),
+                );
+            }
+            override_with(&mut p.username, &args.user);
+            // --realm names the AnyConnect group.
+            override_with(&mut p.group, &args.realm);
         }
     }
     Ok(profile)
@@ -737,6 +757,82 @@ fn login_fortinet(
     })
 }
 
+/// Signs in to an AnyConnect profile on the terminal; asks before trusting an unknown
+/// certificate, and saves it when told to.
+pub(crate) fn anyconnect_login(
+    profile: &AnyConnectProfile,
+    saved_as: Option<&str>,
+    prepared: &Prepared,
+) -> Result<(crate::anyconnect::AcLogin, polytunnel_anyconnect::Client), String> {
+    let client = crate::anyconnect::client_for(profile, &prepared.options);
+    let saves = profile.username.is_some() && profile.options.save_password;
+    let password = (saves && saved_as.is_some())
+        .then(|| saved_as.and_then(|n| keychain::load(&*keychain::native(), n, Item::Password)))
+        .flatten();
+    let mut prompter = crate::anyconnect::TerminalPrompter {
+        username: profile.username.clone(),
+        password,
+        token: saved_token(saved_as, &profile.options),
+        password_sent: false,
+    };
+    let strict = connections::load_defaults().strict_certificates;
+    let mut refused = None;
+    let mut net = crate::anyconnect::Network {
+        client: &client,
+        group: profile.group.as_deref().filter(|g| !g.trim().is_empty()),
+        options: &prepared.options,
+    };
+    let outcome = crate::anyconnect::login_any(
+        profile,
+        &mut net,
+        &mut |line| eprintln!("{line}"),
+        &mut |gateway, info, previous| {
+            if strict {
+                refused = Some(format!(
+                    "the certificate of {gateway} is not trusted, and only known certificates \
+                     are trusted (strict-certificates in ui.toml)"
+                ));
+                return Trust::Cancel;
+            }
+            ask_trust(gateway, info, previous, saved_as, &mut refused)
+        },
+        &mut prompter,
+    );
+    if let Some(name) = saved_as {
+        for (gateway, pin) in &outcome.always {
+            match profiles_file::save_trusted_certificate(name, gateway, *pin) {
+                Ok(()) => eprintln!("Saved: '{name}' always trusts this certificate on {gateway}."),
+                Err(e) => eprintln!("polytunnel: could not save the certificate: {e}"),
+            }
+        }
+    }
+    let login = outcome.result.map_err(|e| match refused {
+        Some(message) if e == CANCELLED => message,
+        _ => e,
+    })?;
+    if let Some(banner) = &login.session.banner {
+        eprintln!("{banner}");
+    }
+    Ok((login, client))
+}
+
+fn login_anyconnect(
+    profile: &AnyConnectProfile,
+    saved_as: Option<&str>,
+    prepared: &Prepared,
+) -> Result<LoginOutput, String> {
+    let (login, _) = anyconnect_login(profile, saved_as, prepared)?;
+    Ok(LoginOutput {
+        protocol: "anyconnect",
+        host: login.session.base,
+        os: None,
+        cookie: login.session.cookie,
+        username: profile.username.clone(),
+        gateway: None,
+        region: None,
+    })
+}
+
 /// `polytunnel profiles`: where the file is and what is in it.
 pub fn list_profiles() -> i32 {
     let Some(path) = paths::profiles_file() else {
@@ -753,6 +849,7 @@ pub fn list_profiles() -> i32 {
                         Profile::GlobalProtect(p) => &p.portal,
                         Profile::FortinetSsl(p) => &p.server,
                         Profile::FortinetIpsec(p) => &p.server,
+                        Profile::AnyConnect(p) => &p.server,
                     };
                     println!("  {name:<20} {:<18} {target}", profile.kind());
                 }
