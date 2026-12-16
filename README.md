@@ -1,8 +1,8 @@
 # Polytunnel
 
-A lightweight, cross-platform VPN client written in Rust for **Palo Alto GlobalProtect** and
-**Fortinet** (SSL VPN and IPsec), with native single sign-on and automatic best-gateway
-selection.
+A lightweight, cross-platform VPN client written in Rust for **Palo Alto GlobalProtect**,
+**Fortinet** (SSL VPN and IPsec) and **Cisco AnyConnect** (and OpenConnect's ocserv), with
+native single sign-on and automatic best-gateway selection.
 
 > **Status: early development.** Nothing here is ready for daily use yet. Follow the
 > [milestones](#roadmap) below.
@@ -19,6 +19,9 @@ picture. Polytunnel aims to be one small app that handles:
   official app does (source region, then priority, then measured response time), with a
   *Find best gateway* button and a preferred gateway that falls back automatically.
 - **Fortinet SSL VPN** with username and password (and two-factor prompts).
+- **Cisco AnyConnect** (Cisco Secure Client servers, and ocserv): password, group and
+  two-factor sign-in, the TLS tunnel and DTLS over UDP
+  ([protocol notes](docs/protocols/anyconnect.md)).
 - **Fortinet dial-up IPsec**: IKEv1 (aggressive mode, pre-shared key + XAuth, mode-config,
   NAT traversal, dead-peer detection), then IKEv2 with EAP and IPsec over TCP.
 - **Pure Rust tunnels**: no openconnect, no extra runtimes. A tiny tray process, a window that
@@ -115,6 +118,13 @@ username = "me"
 type = "fortinet-ipsec"
 server = "vpn.example.net"
 username = "me"
+
+[profile.lab]
+type = "anyconnect"
+server = "vpn.example.org"        # or "vpn.example.org/staff" for a group URL
+backup-servers = ["vpn2.example.org"]
+username = "me"
+group = "Staff"                   # optional: the group chosen at sign-in
 ```
 
 GlobalProtect profiles also accept `preferred-gateway = "<name>"`,
@@ -132,6 +142,7 @@ polytunnel-daemon install        # portable builds only; Windows: wintun.dll nex
 polytunnel connect work          # GlobalProtect: browser SSO, best gateway, tunnel up
 polytunnel connect office        # Fortinet SSL VPN: password (+ code), PPP tunnel up
 polytunnel connect office-ipsec  # Fortinet IPsec: pre-shared key, password (+ code)
+polytunnel connect lab           # Cisco AnyConnect: password (+ code), TLS and DTLS tunnel
 polytunnel status
 polytunnel disconnect
 ```
@@ -228,6 +239,7 @@ src/                       `polytunnel` (root crate): tray agent, window, comman
 crates/polytunnel-core     shared types: HTTP abstraction, secrets, profiles, XML reader
 crates/polytunnel-gp       GlobalProtect login (pre-login, SAML callback, portal, gateway)
 crates/polytunnel-forti    Fortinet SSL VPN login
+crates/polytunnel-anyconnect  Cisco AnyConnect sign-in, CSTP framing and DTLS 1.2 resumption
 crates/polytunnel-daemon   `polytunnel-daemon`: privileged background service
 xtask                      repository tasks (`cargo xtask lint-fixtures`)
 docs/                      architecture notes, decision records, protocol notes

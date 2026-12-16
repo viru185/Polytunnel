@@ -17,7 +17,7 @@ use crate::profile::{
     normalize_server, parse_ipv4_network, valid_host,
 };
 
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// Largest frame accepted in either direction (a connect request may carry a CA bundle and
 /// a client certificate).
@@ -88,6 +88,7 @@ pub struct KillSwitchSettings {
 pub enum Connect {
     GlobalProtect(Box<GpConnect>),
     FortinetSsl(Box<FortiConnect>),
+    AnyConnect(Box<AnyConnectConnect>),
     FortinetIpsec(Box<IpsecConnect>),
 }
 
@@ -135,6 +136,28 @@ pub struct FortiConnect {
     /// The profile's trusted certificate, if it names one (see the profile's `server-cert`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_cert: Option<crate::pin::CertFingerprint>,
+    #[serde(default)]
+    pub options: TunnelOptions,
+}
+
+/// A signed-in Cisco AnyConnect (or ocserv) session to bring up.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnyConnectConnect {
+    pub profile: String,
+    /// `https://host[:port]` of the server that signed in.
+    pub server: String,
+    /// The session token, sent as the `webvpn` cookie.
+    pub cookie: Secret,
+    /// The profile's trusted certificate for this server, if it names one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_cert: Option<crate::pin::CertFingerprint>,
+    /// This computer's name (`X-CSTP-Hostname`).
+    pub computer: String,
+    /// The user agent the sign-in used; the tunnel sends the same.
+    pub user_agent: String,
+    /// Use DTLS (UDP) when the server offers it, with TLS as the fallback.
+    pub allow_dtls: bool,
     #[serde(default)]
     pub options: TunnelOptions,
 }
@@ -571,6 +594,20 @@ impl Connect {
                 forti.options.validate()
             }
             Connect::FortinetIpsec(c) => c.validate(),
+            Connect::AnyConnect(ac) => {
+                check(printable(&ac.profile, 128), "profile name")?;
+                check_server(&ac.server, "server")?;
+                check(
+                    !ac.cookie.is_empty() && printable(ac.cookie.expose(), 4096),
+                    "cookie",
+                )?;
+                check(printable(&ac.computer, 256), "computer name")?;
+                check(
+                    !ac.user_agent.is_empty() && printable(&ac.user_agent, 256),
+                    "user agent",
+                )?;
+                ac.options.validate()
+            }
         }
     }
 
@@ -579,6 +616,7 @@ impl Connect {
             Connect::GlobalProtect(gp) => &gp.profile,
             Connect::FortinetSsl(f) => &f.profile,
             Connect::FortinetIpsec(c) => &c.profile,
+            Connect::AnyConnect(c) => &c.profile,
         }
     }
 }
@@ -768,6 +806,35 @@ mod tests {
             .unwrap()
             .replace("sha256:0123", "sha256:zz23");
         assert!(serde_json::from_str::<Connect>(&json).is_err());
+    }
+
+    #[test]
+    fn anyconnect_requests_are_checked() {
+        let good = AnyConnectConnect {
+            profile: "lab".into(),
+            server: "https://vpn.example.com:8443".into(),
+            cookie: Secret::new("FAKE@token@01"),
+            server_cert: None,
+            computer: "laptop".into(),
+            user_agent: "Open AnyConnect VPN Agent Polytunnel 0.0.0".into(),
+            allow_dtls: true,
+            options: TunnelOptions::default(),
+        };
+        let check = |change: fn(&mut AnyConnectConnect)| {
+            let mut c = good.clone();
+            change(&mut c);
+            Connect::AnyConnect(Box::new(c)).validate()
+        };
+        assert_eq!(check(|_| {}), Ok(()));
+        assert!(check(|c| c.server = "https://vpn.example.com/staff".into()).is_err());
+        assert!(check(|c| c.cookie = Secret::new("")).is_err());
+        assert!(check(|c| c.user_agent = "bad\r\nX-Injected: 1".into()).is_err());
+        assert!(check(|c| c.computer = "line\nbreak".into()).is_err());
+        let json = serde_json::to_string(&Connect::AnyConnect(Box::new(good.clone()))).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Connect>(&json).unwrap(),
+            Connect::AnyConnect(Box::new(good))
+        );
     }
 
     #[test]

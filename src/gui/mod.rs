@@ -25,8 +25,9 @@ use polytunnel_core::Secret;
 use polytunnel_core::ipc::{KillSwitchSettings, Status};
 use polytunnel_core::pin::CertFingerprint;
 use polytunnel_core::profile::{
-    EapMethodName, FortinetIpsecProfile, FortinetSslProfile, GatewayPolicy, GlobalProtectProfile,
-    IpsecTransport, ProbeMethod, Profile, Profiles, normalize_server, valid_host,
+    AnyConnectProfile, EapMethodName, FortinetIpsecProfile, FortinetSslProfile, GatewayPolicy,
+    GlobalProtectProfile, IpsecTransport, ProbeMethod, Profile, Profiles, normalize_server,
+    valid_host,
 };
 use polytunnel_gp::rank::Ranking;
 use polytunnel_http::CertInfo;
@@ -161,6 +162,7 @@ enum Kind {
     GlobalProtect,
     FortinetSsl,
     FortinetIpsec,
+    AnyConnect,
 }
 
 /// The profile form.
@@ -176,7 +178,8 @@ struct Editor {
     realm: String,
     /// Fortinet: more gateways, tried in order after `server`.
     backups: Vec<String>,
-    /// Fortinet SSL: the trusted certificate's SHA-256 (empty: the system decides).
+    /// Fortinet SSL and AnyConnect: the trusted certificate's SHA-256 (empty: the system
+    /// decides).
     server_cert: String,
     strict_tiers: bool,
     tcp_probe: bool,
@@ -190,8 +193,11 @@ struct Editor {
     tcp: bool,
     /// The profile being edited: settings the form does not show are kept.
     gp_base: GlobalProtectProfile,
+    /// Also holds an AnyConnect profile's trusted certificates while it is edited (the
+    /// Security section edits them here for both).
     forti_base: FortinetSslProfile,
     ipsec_base: FortinetIpsecProfile,
+    ac_base: AnyConnectProfile,
     /// The connection settings (saved password, codes, certificates, network).
     opts: OptionsForm,
     error: Option<String>,
@@ -223,6 +229,7 @@ impl Editor {
             gp_base: GlobalProtectProfile::default(),
             forti_base: FortinetSslProfile::default(),
             ipsec_base: FortinetIpsecProfile::default(),
+            ac_base: AnyConnectProfile::default(),
             opts: OptionsForm::default(),
             error: None,
         }
@@ -279,6 +286,22 @@ impl Editor {
                 tcp: p.transport == Some(IpsecTransport::Tcp),
                 ipsec_base: p.clone(),
                 ..Editor::new(Kind::FortinetIpsec)
+            },
+            Profile::AnyConnect(p) => Editor {
+                original: Some(name.to_string()),
+                name: name.to_string(),
+                server: p.server.clone(),
+                username: text(&p.username),
+                realm: text(&p.group),
+                backups: p.backup_servers.clone(),
+                server_cert: p.server_cert.map(|c| c.to_string()).unwrap_or_default(),
+                forti_base: FortinetSslProfile {
+                    server_cert: p.server_cert,
+                    trusted_certs: p.trusted_certs.clone(),
+                    ..FortinetSslProfile::default()
+                },
+                ac_base: p.clone(),
+                ..Editor::new(Kind::AnyConnect)
             },
         }
     }
@@ -355,6 +378,21 @@ impl Editor {
                     ),
                 },
                 ..self.forti_base.clone()
+            }),
+            Kind::AnyConnect => Profile::AnyConnect(AnyConnectProfile {
+                options,
+                server: self.server.trim().to_string(),
+                backup_servers: backups,
+                username: opt(&self.username),
+                group: opt(&self.realm),
+                server_cert: match self.server_cert.trim() {
+                    "" => None,
+                    pin => Some(
+                        pin.parse()
+                            .map_err(|e| format!("Server certificate: {e}."))?,
+                    ),
+                },
+                trusted_certs: self.forti_base.trusted_certs.clone(),
             }),
             Kind::FortinetIpsec => {
                 let group: u16 = self
@@ -891,6 +929,7 @@ impl App {
                 let name = match which.as_str() {
                     "edit-gp" => "Work",
                     "edit-ipsec" => "Lab",
+                    "edit-ac" => "Campus",
                     _ => "Office",
                 };
                 if let Some(profile) = app.profiles.get(name).cloned() {
@@ -1462,6 +1501,7 @@ impl App {
                 Profile::GlobalProtect(p) => p.portal.clone(),
                 Profile::FortinetSsl(p) => p.server.clone(),
                 Profile::FortinetIpsec(p) => p.server.clone(),
+                Profile::AnyConnect(p) => p.server.clone(),
             };
             (p.kind().to_string(), server.trim().to_ascii_lowercase())
         };
@@ -1750,7 +1790,7 @@ fn debug_pages() -> Option<Vec<Page>> {
         "profiles" => Page::Profiles,
         "add" => Page::AddIntegration,
         "add-type" => Page::AddType(1),
-        "edit" | "edit-ssl" | "edit-gp" | "edit-ipsec" => Page::Edit,
+        "edit" | "edit-ssl" | "edit-gp" | "edit-ipsec" | "edit-ac" => Page::Edit,
         "gateways" => Page::Gateways("Work".into()),
         "gateway-order" => Page::GatewayOrder("Office".into()),
         "import" => Page::Import,
@@ -1844,6 +1884,12 @@ server = "de.example.net"
 [profile.Chicago]
 type = "global-protect"
 portal = "chi.example.com"
+
+[profile.Campus]
+type = "anyconnect"
+server = "vpn.example.edu"
+username = "a.user"
+group = "Staff"
 
 [profile."Customer A"]
 type = "fortinet-ssl"
@@ -2434,7 +2480,7 @@ mod tests {
 
     #[test]
     fn many_screenshot_profiles_parse() {
-        assert_eq!(sample_profiles_from(true).profiles.len(), 10);
+        assert_eq!(sample_profiles_from(true).profiles.len(), 11);
     }
 
     #[test]

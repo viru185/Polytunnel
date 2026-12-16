@@ -1,0 +1,20 @@
+[package]
+name = "polytunnel-anyconnect"
+version = "0.1.1"
+description = "Cisco AnyConnect and OpenConnect (ocserv) for Polytunnel: XML sign-in, CSTP and DTLS."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+aes-gcm.workspace = true
+getrandom.workspace = true
+hmac.workspace = true
+polytunnel-core.workspace = true
+sha2.workspace = true
+zeroize.workspace = true
+
+[lints]
+workspace = true

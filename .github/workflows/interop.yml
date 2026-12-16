@@ -5,6 +5,8 @@ name: Interop
 # - strongSwan stands in for a FortiGate: IKEv1 aggressive mode with PSK + XAuth, IKEv2 with
 #   a PSK, and IKEv2 with an ECDSA gateway certificate + EAP-MSCHAPv2.
 # - libreswan: IKEv2 with IKE and ESP over TCP (RFC 9329).
+# - ocserv (OpenConnect VPN Server) for Cisco AnyConnect: sign-in, groups, the TLS tunnel and
+#   DTLS.
 on:
   push:
     branches: [main]
@@ -257,3 +259,105 @@ jobs:
       - name: libreswan log
         if: always()
         run: docker logs swan 2>&1 | tail -300
+
+  ocserv:
+    name: AnyConnect against ocserv
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y libssl-dev
+      - name: Build the test
+        run: |
+          bin=$(cargo test --locked -p polytunnel-daemon --test anyconnect_interop --no-run --message-format=json | jq -r 'select(.executable != null and .target.name == "anyconnect_interop") | .executable' | tail -1)
+          test -x "$bin"
+          echo "TEST_BIN=$bin" >> "$GITHUB_ENV"
+      - name: Start ocserv
+        run: |
+          # Fresh random credentials and certificates for every run.
+          user="interop$(openssl rand -hex 2)"
+          password=$(openssl rand -hex 12)
+          dir="$RUNNER_TEMP/ocserv"
+          mkdir -p "$dir"
+          openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 30 \
+            -subj "/CN=Polytunnel interop CA" -keyout "$dir/ca.key" -out "$dir/ca.pem" \
+            -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign
+          openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+            -subj "/CN=gateway.test" -keyout "$dir/server.key" -out "$dir/server.csr"
+          printf 'subjectAltName=DNS:gateway.test\nextendedKeyUsage=serverAuth\n' > "$dir/ext.cnf"
+          openssl x509 -req -in "$dir/server.csr" -CA "$dir/ca.pem" -CAkey "$dir/ca.key" \
+            -CAcreateserial -days 30 -extfile "$dir/ext.cnf" -out "$dir/server.pem"
+          chmod 644 "$dir/server.key"
+          {
+            echo "POLYTUNNEL_INTEROP_USER=$user"
+            echo "POLYTUNNEL_INTEROP_PASSWORD=$password"
+            echo "POLYTUNNEL_INTEROP_CA_FILE=$dir/ca.pem"
+          } >> "$GITHUB_ENV"
+          cat > "$dir/ocserv.conf" <<EOF
+          auth = "plain[passwd=/etc/ocserv/ocpasswd]"
+          tcp-port = 443
+          udp-port = 443
+          run-as-user = nobody
+          run-as-group = nogroup
+          socket-file = /run/ocserv-socket
+          server-cert = /ocserv/server.pem
+          server-key = /ocserv/server.key
+          isolate-workers = false
+          max-clients = 16
+          max-same-clients = 8
+          keepalive = 30
+          dpd = 30
+          mobile-dpd = 1800
+          switch-to-tcp-timeout = 25
+          try-mtu-discovery = false
+          tls-priorities = "NORMAL:%SERVER_PRECEDENCE:%COMPAT:-VERS-SSL3.0:-VERS-TLS1.0:-VERS-TLS1.1"
+          auth-timeout = 240
+          cookie-timeout = 300
+          deny-roaming = false
+          rekey-time = 172800
+          rekey-method = ssl
+          use-occtl = false
+          pid-file = /run/ocserv.pid
+          device = vpns
+          predictable-ips = true
+          default-domain = example.test
+          ipv4-network = 203.0.113.0/26
+          route = $POLYTUNNEL_INTEROP_NETWORK
+          cisco-client-compat = true
+          dtls-legacy = true
+          select-group = staff
+          select-group = lab
+          auto-select-group = false
+          EOF
+          cat > "$dir/start.sh" <<EOF
+          set -e
+          apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ocserv iproute2 > /dev/null
+          ip link add dummy0 type dummy
+          ip addr add $POLYTUNNEL_INTEROP_PING/24 dev dummy0
+          ip link set dummy0 up
+          printf '%s\n%s\n' "$password" "$password" | ocpasswd -c /etc/ocserv/ocpasswd -g staff,lab "$user"
+          echo "ocserv configured"
+          exec ocserv --foreground --debug=3 --config /ocserv/ocserv.conf
+          EOF
+          docker run -d --name ocserv --cap-add NET_ADMIN --device /dev/net/tun \
+            -v "$dir:/ocserv:ro" ubuntu:24.04 bash /ocserv/start.sh
+          # Ready once ocserv listens on TCP 443 (the package install comes first).
+          ready=
+          for _ in $(seq 240); do
+            if docker exec ocserv sh -c 'ss -ltn 2>/dev/null | grep -q ":443 "'; then ready=1; break; fi
+            if [ -z "$(docker ps -q --filter name=ocserv)" ]; then docker logs ocserv; exit 1; fi
+            sleep 1
+          done
+          [ -n "$ready" ] || { docker logs ocserv 2>&1 | tail -50; exit 1; }
+          sleep 2
+          gateway=$(docker inspect -f '{{.NetworkSettings.IPAddress}}' ocserv)
+          echo "POLYTUNNEL_INTEROP_GATEWAY=$gateway" >> "$GITHUB_ENV"
+      - name: Sign in, groups, connect over TLS and DTLS, ping, disconnect
+        run: sudo -E "$TEST_BIN" --ignored --test-threads=1 --nocapture
+      - name: ocserv log
+        if: always()
+        run: docker logs ocserv 2>&1 | tail -400
