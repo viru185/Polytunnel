@@ -82,7 +82,9 @@ pub fn login(
     };
     let mut base = base_of(&url);
     let mut jar = CookieJar::default();
-    let mut request = init_request(&url, client, group);
+    // First without a group: the answer lists the server's groups, so an unknown one is
+    // caught here (a server asked for one it lacks just turns the password down later).
+    let mut request = init_request(&url, client, None);
     let mut switched = false;
     for _ in 0..MAX_STEPS {
         let response = send(t, request, &mut jar, &mut base)?;
@@ -133,6 +135,9 @@ pub fn login(
                 continue;
             }
             chosen = Some(value.clone());
+        } else if let (Some(want), None) = (group, &form.groups) {
+            // No list to choose from: name the group in the answer and let the server decide.
+            chosen = Some(want.to_string());
         }
         let answers = if form.questions().next().is_some() {
             prompter.answer(&form)?
@@ -324,6 +329,41 @@ mod tests {
         )
         .unwrap_err();
         assert!(e.to_string().contains("no group \"Ops\""), "{e}");
+    }
+
+    #[test]
+    fn without_a_list_the_group_goes_in_the_answer() {
+        let plain = Response::new(
+            200,
+            r#"<config-auth client="vpn" type="auth-request"><auth id="main">
+<form action="/auth"><input type="text" name="username" label="Username:"/>
+<input type="password" name="password" label="Password:"/></form></auth></config-auth>"#,
+        );
+        let t = script(vec![plain, ocserv_complete()]);
+        let mut answers = Answers(vec![vec![("username", "u"), ("password", "p")]], Vec::new());
+        login(
+            &t,
+            "https://vpn.example.com",
+            &client(),
+            Some("Lab"),
+            &mut answers,
+        )
+        .unwrap();
+        let requests = t.requests.borrow();
+        assert!(
+            !requests[0]
+                .body
+                .as_ref()
+                .unwrap()
+                .contains("<group-select>")
+        );
+        assert!(
+            requests[1]
+                .body
+                .as_ref()
+                .unwrap()
+                .contains("<group-select>Lab</group-select>")
+        );
     }
 
     #[test]

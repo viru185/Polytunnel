@@ -196,6 +196,11 @@ fn wrong_password_is_turned_down() {
 #[ignore = "needs ocserv"]
 fn a_group_is_chosen() {
     sign_in(env("PASSWORD"), Some("lab")).expect("signed in to the lab group");
+    // Caught from the server's list when it sends one, else turned down by the server.
     let error = sign_in(env("PASSWORD"), Some("nowhere")).unwrap_err();
-    assert!(error.to_string().contains("no group"), "{error}");
+    println!("unknown group: {error}");
+    assert!(
+        error.to_string().contains("no group") || matches!(error, AcError::AuthFailed(_)),
+        "{error}"
+    );
 }
