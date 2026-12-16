@@ -8,6 +8,7 @@ mod anyconnect;
 mod f5;
 mod fortinet;
 mod globalprotect;
+mod juniper;
 mod pulse;
 mod zscaler;
 
@@ -23,6 +24,7 @@ pub const ALL: &[&Integration] = &[
     &zscaler::INTEGRATION,
     &f5::INTEGRATION,
     &pulse::INTEGRATION,
+    &juniper::INTEGRATION,
 ];
 
 /// One VPN integration (a vendor's family of connection types).
@@ -193,6 +195,7 @@ pub fn of(profile: &Profile) -> (&'static Integration, &'static ConnType) {
         Profile::Zscaler(_) => find(Kind::Zscaler, false),
         Profile::F5(_) => find(Kind::F5, false),
         Profile::Pulse(_) => find(Kind::Pulse, false),
+        Profile::Juniper(_) => find(Kind::Juniper, false),
     }
 }
 
@@ -207,6 +210,7 @@ pub fn servers(profile: &Profile) -> Vec<String> {
         Profile::Zscaler(p) => vec![polytunnel_core::profile::host_of(&p.pac_url)],
         Profile::F5(p) => p.servers(),
         Profile::Pulse(p) => p.servers(),
+        Profile::Juniper(p) => p.servers(),
     }
 }
 

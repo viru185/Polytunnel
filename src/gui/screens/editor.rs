@@ -313,7 +313,7 @@ fn shown(editor: &Editor, id: FieldId) -> bool {
         }
         FieldId::AddPin => matches!(
             editor.kind,
-            Kind::FortinetSsl | Kind::AnyConnect | Kind::F5 | Kind::Pulse
+            Kind::FortinetSsl | Kind::AnyConnect | Kind::F5 | Kind::Pulse | Kind::Juniper
         ),
         _ => true,
     }

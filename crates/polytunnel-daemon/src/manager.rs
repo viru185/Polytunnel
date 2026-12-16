@@ -180,6 +180,11 @@ impl Manager {
                 self.runtime
                     .spawn(crate::pulse::run(*p, run_status, stop_rx))
             }
+            Connect::Juniper(jn) => {
+                info!("connect request for profile '{profile}' (Juniper Network Connect)");
+                self.runtime
+                    .spawn(crate::juniper::run(*jn, run_status, stop_rx))
+            }
             Connect::FortinetIpsec(c) => {
                 info!("connect request for profile '{profile}' (Fortinet IPsec)");
                 let (tx, rx) = mpsc::channel(4);
