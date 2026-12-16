@@ -32,6 +32,8 @@ picture. Polytunnel aims to be one small app that handles:
   sign-in, the TLS tunnel and ESP over UDP ([protocol notes](docs/protocols/pulse.md)).
 - **Juniper Network Connect** (Juniper SSL VPN): password, realm, role and token sign-in, the
   TLS tunnel and ESP over UDP ([protocol notes](docs/protocols/juniper.md)).
+- **Array Networks** AG SSL VPN (experimental): password sign-in and the TLS tunnel
+  ([protocol notes](docs/protocols/array.md)).
 - **Fortinet dial-up IPsec**: IKEv1 (aggressive mode, pre-shared key + XAuth, mode-config,
   NAT traversal, dead-peer detection), then IKEv2 with EAP and IPsec over TCP.
 - **Pure Rust tunnels**: no openconnect, no extra runtimes. A tiny tray process, a window that
@@ -157,6 +159,12 @@ server = "nc.example.org"         # or "nc.example.org/staff" for a sign-in URL
 username = "me"
 realm = "Staff"                   # optional: the realm chosen at sign-in
 role = "Engineers"                # optional: the role, when the server offers several
+
+[profile.branch]
+type = "array"                    # experimental
+server = "ag.example.net"
+username = "me"
+method = "LocalDB"                # optional: the sign-in method, when there are several
 ```
 
 GlobalProtect profiles also accept `preferred-gateway = "<name>"`,
@@ -178,6 +186,7 @@ polytunnel connect lab           # Cisco AnyConnect: password (+ code), TLS and 
 polytunnel connect branch        # F5 BIG-IP: password (+ code), PPP tunnel up
 polytunnel connect campus        # Pulse Connect Secure: password (+ code), TLS and ESP tunnel
 polytunnel connect campus        # Juniper: password (+ code), TLS tunnel and ESP
+polytunnel connect branch        # Array Networks (experimental): password, TLS tunnel
 polytunnel status
 polytunnel disconnect
 ```
@@ -304,6 +313,7 @@ crates/polytunnel-anyconnect  Cisco AnyConnect sign-in, CSTP framing and DTLS 1.
 crates/polytunnel-f5       F5 BIG-IP sign-in, resource settings, PPP framing and IPv6CP
 crates/polytunnel-pulse    Pulse Connect Secure sign-in (IF-T/TLS, EAP) and tunnel settings
 crates/polytunnel-juniper  Juniper Network Connect sign-in, oNCP framing and ESP settings
+crates/polytunnel-array    Array Networks sign-in, tunnel settings and packet framing
 crates/polytunnel-daemon   `polytunnel-daemon`: privileged background service
 xtask                      repository tasks (`cargo xtask lint-fixtures`)
 docs/                      architecture notes, decision records, protocol notes

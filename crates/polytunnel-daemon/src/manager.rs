@@ -185,6 +185,11 @@ impl Manager {
                 self.runtime
                     .spawn(crate::juniper::run(*jn, run_status, stop_rx))
             }
+            Connect::Array(ar) => {
+                info!("connect request for profile '{profile}' (Array Networks)");
+                self.runtime
+                    .spawn(crate::array::run(*ar, run_status, stop_rx))
+            }
             Connect::FortinetIpsec(c) => {
                 info!("connect request for profile '{profile}' (Fortinet IPsec)");
                 let (tx, rx) = mpsc::channel(4);

@@ -5,6 +5,7 @@
 //! `docs/adding-an-integration.md`.
 
 mod anyconnect;
+mod array;
 mod f5;
 mod fortinet;
 mod globalprotect;
@@ -25,6 +26,7 @@ pub const ALL: &[&Integration] = &[
     &f5::INTEGRATION,
     &pulse::INTEGRATION,
     &juniper::INTEGRATION,
+    &array::INTEGRATION,
 ];
 
 /// One VPN integration (a vendor's family of connection types).
@@ -196,6 +198,7 @@ pub fn of(profile: &Profile) -> (&'static Integration, &'static ConnType) {
         Profile::F5(_) => find(Kind::F5, false),
         Profile::Pulse(_) => find(Kind::Pulse, false),
         Profile::Juniper(_) => find(Kind::Juniper, false),
+        Profile::Array(_) => find(Kind::Array, false),
     }
 }
 
@@ -211,6 +214,7 @@ pub fn servers(profile: &Profile) -> Vec<String> {
         Profile::F5(p) => p.servers(),
         Profile::Pulse(p) => p.servers(),
         Profile::Juniper(p) => p.servers(),
+        Profile::Array(p) => p.servers(),
     }
 }
 
