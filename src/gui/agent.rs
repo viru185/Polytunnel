@@ -510,6 +510,10 @@ pub fn run() -> i32 {
     };
     // A sign-in entry left by an older version starts this one from now on.
     crate::autostart::refresh();
+    // A Zscaler proxy left on by a run that ended (a crash, a restart) goes off.
+    if let Some(line) = crate::zscaler::recover() {
+        crate::applog::write("INFO", &line);
+    }
 
     #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
     let mut builder = EventLoop::<UserEvent>::with_user_event();
@@ -557,7 +561,8 @@ pub fn run() -> i32 {
         .name("tray-status".into())
         .spawn(move || {
             loop {
-                let status = connect::status();
+                // A connected Zscaler profile is this user's proxy, not the service's.
+                let status = crate::zscaler::with_proxy(connect::status());
                 // The kill switch decides between "not connected" and "internet blocked".
                 let killswitch = status
                     .as_ref()
@@ -814,6 +819,9 @@ impl Agent {
             {
                 None
             }
+            (Some(_), Status::Connected { .. }) if crate::zscaler::is_proxy(now) => {
+                Some(crate::zscaler::CONNECTED.to_string())
+            }
             (
                 Some(_),
                 Status::Connected {
@@ -1057,7 +1065,7 @@ impl Agent {
         } else if id == self.primary_item.id() {
             match self.primary_action.clone() {
                 Action::Disconnect => {
-                    let _ = connect::disconnect();
+                    let _ = crate::zscaler::disconnect();
                 }
                 Action::Connect(name) => self.connect_profile(name),
                 Action::Nothing => {}
@@ -1084,7 +1092,7 @@ impl Agent {
     /// running unseen.
     fn quit(&mut self, event_loop: &ActiveEventLoop) {
         if self.status.as_ref().is_some_and(active) {
-            let _ = connect::disconnect();
+            let _ = crate::zscaler::disconnect();
         }
         let _ = instance::send(Role::Gui, Message::Quit);
         event_loop.exit();

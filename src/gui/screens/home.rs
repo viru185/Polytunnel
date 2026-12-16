@@ -3,7 +3,7 @@
 
 use eframe::egui::{self, Align2, CornerRadius, Rect, Sense, Shadow, Ui, pos2, vec2};
 use polytunnel_core::ipc::{KillSwitchMode, KillSwitchSettings, Status};
-use polytunnel_core::profile::Profile;
+use polytunnel_core::profile::{Profile, ZscalerProfile};
 
 use super::profiles::{GatewayMode, gateway_mode};
 use super::{body, body_at};
@@ -11,7 +11,7 @@ use crate::connect;
 use crate::gui::icons::{self, Icon};
 use crate::gui::integrations::{self, Gateways};
 use crate::gui::widgets::{self, Banner, Kind as Button, Lead, Mood, Tone};
-use crate::gui::{App, Confirm, Page, active_profile, bytes, elapsed, theme};
+use crate::gui::{App, Confirm, Level, Page, active_profile, bytes, elapsed, theme};
 
 /// What Home shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -241,6 +241,8 @@ enum Do {
     OpenBrowser,
     PasteToggle,
     UsePaste,
+    /// Zscaler: open Zscaler's check page in the browser.
+    CheckProxy,
 }
 
 impl App {
@@ -263,7 +265,13 @@ impl App {
             }
         };
         let mode = self.killswitch.as_ref().map(|(s, _, _)| s.mode);
-        match &self.status {
+        // A Zscaler profile needs no service: without it, it is only "not connected".
+        let idle = Ok(Status::Idle {});
+        let status = match &self.status {
+            Some(Err(_)) if self.current_is_proxy() => Some(&idle),
+            other => other.as_ref(),
+        };
+        match status {
             None => State::Checking,
             Some(Err(_)) => State::Service,
             Some(Ok(status)) => match status {
@@ -298,6 +306,13 @@ impl App {
                 }
             },
         }
+    }
+
+    /// Is Home's profile a Zscaler one (the system proxy, not a tunnel)?
+    fn current_is_proxy(&self) -> bool {
+        self.current_profile()
+            .and_then(|name| self.profiles.get(&name))
+            .is_some_and(|p| matches!(p, Profile::Zscaler(_)))
     }
 
     /// The failure Home shows (the service's, or this window's last attempt).
@@ -377,10 +392,17 @@ impl App {
                 if state != State::First
                     && let Some((settings, active, _)) = &self.killswitch
                 {
-                    let connected = matches!(
-                        state,
-                        State::Connected | State::Limited | State::Reconnecting
-                    );
+                    // A Zscaler connection is a proxy: the kill switch has no tunnel to hold to.
+                    let proxy = self
+                        .status
+                        .as_ref()
+                        .and_then(|s| s.as_ref().ok())
+                        .is_some_and(crate::zscaler::is_proxy);
+                    let connected = !proxy
+                        && matches!(
+                            state,
+                            State::Connected | State::Limited | State::Reconnecting
+                        );
                     let (icon, text, warn) = match settings.mode {
                         KillSwitchMode::Off => (Icon::Shield, "Kill switch off", false),
                         KillSwitchMode::Always => (Icon::Lock, "Lockdown", true),
@@ -516,6 +538,7 @@ impl App {
             .map(|s| s.trim_start_matches("https://").to_string())
             .unwrap_or_default();
         let name = current.clone().unwrap_or_default();
+        let proxy = matches!(profile, Some(Profile::Zscaler(_)));
         let server = match &self.status {
             Some(Ok(Status::Connected { server, .. } | Status::Reconnecting { server, .. })) => {
                 server.clone()
@@ -523,6 +546,7 @@ impl App {
             _ => hosts.clone(),
         };
         let line = match state {
+            State::Connecting if proxy => "Setting the proxy…".into(),
             // Connecting shows its steps here instead.
             State::Checking | State::Disconnecting | State::Connecting => String::new(),
             State::Idle | State::Failed if name.is_empty() => "Choose a profile below.".into(),
@@ -593,7 +617,7 @@ impl App {
             ui.add_space(4.0);
             let (slot, _) =
                 ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
-            if state == State::Connecting {
+            if state == State::Connecting && !proxy {
                 self.steps(ui, slot);
             } else if !line.is_empty() {
                 ui.put(
@@ -954,6 +978,10 @@ impl App {
         if matches!(state, State::Checking) {
             return;
         }
+        if let Profile::Zscaler(z) = &profile {
+            self.proxy_card(ui, state, z, todo);
+            return;
+        }
         let live = match &self.status {
             Some(Ok(Status::Connected {
                 server,
@@ -1011,6 +1039,70 @@ impl App {
                 first = false;
             }
             self.gateway_row(ui, &name, &profile, first, todo);
+        });
+    }
+
+    /// A Zscaler profile's card: while connected, what the proxy does and "Check" (opens
+    /// Zscaler's page in the browser, only when clicked); the PAC file's server.
+    fn proxy_card(&self, ui: &mut Ui, state: State, profile: &ZscalerProfile, todo: &mut Vec<Do>) {
+        let connected = matches!(state, State::Connected | State::Limited);
+        let host = polytunnel_core::profile::host_of(&profile.pac_url);
+        widgets::card(ui, false, |ui| {
+            if connected {
+                let p = widgets::pal(ui);
+                egui::Frame::NONE
+                    .inner_margin(egui::Margin::same(16))
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(crate::zscaler::CONNECTED)
+                                    .font(theme::semibold(14.0))
+                                    .color(p.text),
+                            )
+                            .wrap(),
+                        );
+                        let line = match &profile.cloud {
+                            Some(cloud) => format!(
+                                "Private company apps (ZPA) aren't covered. Check opens \
+                                 Zscaler's page, which should name {cloud}."
+                            ),
+                            None => "Private company apps (ZPA) aren't covered. Check opens \
+                                     Zscaler's page in your browser."
+                                .to_string(),
+                        };
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(line).size(12.0).color(p.text2))
+                                .wrap(),
+                        );
+                        ui.add_space(8.0);
+                        if widgets::button(
+                            ui,
+                            Button::Secondary,
+                            "Check",
+                            Some(Icon::External),
+                            true,
+                        )
+                        .on_hover_text(crate::zscaler::CHECK_URL)
+                        .clicked()
+                        {
+                            todo.push(Do::CheckProxy);
+                        }
+                    });
+                widgets::value_row(ui, "PAC address", &host, None);
+            } else {
+                widgets::nav_row(
+                    ui,
+                    "PAC address",
+                    &host,
+                    None,
+                    true,
+                    profile.cloud.is_none(),
+                );
+            }
+            if let Some(cloud) = &profile.cloud {
+                widgets::value_row(ui, "Zscaler cloud", cloud, None);
+            }
         });
     }
 
@@ -1653,6 +1745,14 @@ impl App {
                     let _ = browser.paste.send(browser.pasted.clone());
                 }
             }
+            Do::CheckProxy if self.fake => {}
+            Do::CheckProxy => match crate::browser::open(crate::zscaler::CHECK_URL) {
+                Ok(()) => self.log(format!(
+                    "Opened {} in your browser: it says whether web traffic goes through Zscaler.",
+                    crate::zscaler::CHECK_URL
+                )),
+                Err(e) => self.log_at(Level::Problem, format!("Could not open the browser: {e}")),
+            },
         }
     }
 }

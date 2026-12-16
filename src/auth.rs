@@ -40,6 +40,11 @@ pub fn run(args: &AuthArgs) -> i32 {
             let prepared = cli_prepare(args, &p.server, &p.options)?;
             login_anyconnect(&p, profile_name(args), &prepared)
         }
+        Profile::Zscaler(_) => Err(
+            "a Zscaler profile has no VPN login to hand to another client; connect with \
+             'polytunnel connect <profile>' instead"
+                .into(),
+        ),
         Profile::FortinetIpsec(_) => Err(
             "IPsec has no web login to hand to another client; connect with              'polytunnel connect <profile>' instead"
                 .into(),
@@ -156,6 +161,18 @@ pub(crate) fn resolve(args: &AuthArgs) -> Result<Profile, String> {
             override_with(&mut p.username, &args.user);
             // --realm names the AnyConnect group.
             override_with(&mut p.group, &args.realm);
+        }
+        Profile::Zscaler(_) => {
+            if args.user.is_some()
+                || args.gateway.is_some()
+                || args.prefer.is_some()
+                || args.realm.is_some()
+                || args.paste
+                || !args.browser
+                || args.embedded
+            {
+                return Err("Zscaler profiles take no options".into());
+            }
         }
     }
     Ok(profile)
@@ -850,6 +867,7 @@ pub fn list_profiles() -> i32 {
                         Profile::FortinetSsl(p) => &p.server,
                         Profile::FortinetIpsec(p) => &p.server,
                         Profile::AnyConnect(p) => &p.server,
+                        Profile::Zscaler(p) => &p.pac_url,
                     };
                     println!("  {name:<20} {:<18} {target}", profile.kind());
                 }

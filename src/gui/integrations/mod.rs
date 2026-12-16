@@ -7,6 +7,7 @@
 mod anyconnect;
 mod fortinet;
 mod globalprotect;
+mod zscaler;
 
 use polytunnel_core::profile::Profile;
 
@@ -17,6 +18,7 @@ pub const ALL: &[&Integration] = &[
     &globalprotect::INTEGRATION,
     &fortinet::INTEGRATION,
     &anyconnect::INTEGRATION,
+    &zscaler::INTEGRATION,
 ];
 
 /// One VPN integration (a vendor's family of connection types).
@@ -138,6 +140,8 @@ pub enum FieldId {
     Network,
     /// The user agent, computer name, server address and name, old encryption.
     Identity,
+    /// A note, not a value: the label is its title and the help its text.
+    Note,
 }
 
 pub const fn field(id: FieldId, label: &'static str) -> Field {
@@ -182,6 +186,7 @@ pub fn of(profile: &Profile) -> (&'static Integration, &'static ConnType) {
         Profile::FortinetSsl(_) => find(Kind::FortinetSsl, false),
         Profile::FortinetIpsec(p) => find(Kind::FortinetIpsec, crate::ipsec::ike_version(p) == 2),
         Profile::AnyConnect(_) => find(Kind::AnyConnect, false),
+        Profile::Zscaler(_) => find(Kind::Zscaler, false),
     }
 }
 
@@ -192,6 +197,8 @@ pub fn servers(profile: &Profile) -> Vec<String> {
         Profile::FortinetSsl(p) => p.servers(),
         Profile::FortinetIpsec(p) => p.servers(),
         Profile::AnyConnect(p) => p.servers(),
+        // The PAC file's server.
+        Profile::Zscaler(p) => vec![polytunnel_core::profile::host_of(&p.pac_url)],
     }
 }
 

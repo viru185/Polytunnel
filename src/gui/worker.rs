@@ -169,6 +169,12 @@ fn run(
     events: &Notifier,
     cancel: &AtomicBool,
 ) -> Result<String, String> {
+    // A Zscaler profile only sets this user's proxy: no service, no sign-in here.
+    if let Profile::Zscaler(p) = profile {
+        return crate::zscaler::connect(name, p, &mut |line| events.progress(line), &|| {
+            cancel.load(Ordering::SeqCst)
+        });
+    }
     // Fail early if the service is missing, before any login.
     connect::status()?;
     let defaults = connections::load_defaults();
@@ -180,10 +186,12 @@ fn run(
         Profile::FortinetSsl(p) => login_fortinet(name, p, events, &defaults, &secrets)?,
         Profile::FortinetIpsec(p) => ipsec_request(name, p, events, &defaults, &secrets)?,
         Profile::AnyConnect(p) => login_anyconnect(name, p, events, &defaults, &secrets)?,
+        Profile::Zscaler(_) => unreachable!("connected above"),
     };
     if cancel.load(Ordering::SeqCst) {
         return Err("cancelled".into());
     }
+    crate::zscaler::off_for_tunnel(&mut |line| events.progress(line));
     connect::send_connect(request)?;
     events.progress("Bringing the tunnel up...");
     let status = connect::wait_connected(

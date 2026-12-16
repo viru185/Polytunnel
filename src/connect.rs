@@ -115,6 +115,9 @@ pub fn transport_name(transport: &str) -> String {
 pub fn describe(status: &Status) -> String {
     match status {
         Status::Idle {} => "Not connected.".into(),
+        Status::Connected { profile, .. } if crate::zscaler::is_proxy(status) => {
+            format!("{} ({profile}).", crate::zscaler::CONNECTED)
+        }
         Status::Connecting { profile } => format!("Connecting ({profile})..."),
         Status::NeedsInput { profile, .. } => {
             format!("Connecting ({profile}): waiting for your sign-in input...")
@@ -233,6 +236,9 @@ fn connect_request(args: &AuthArgs) -> Result<Connect, String> {
             let (login, client) = auth::anyconnect_login(&p, auth::profile_name(args), &prepared)?;
             crate::anyconnect::connect_request(profile, login, &client, &prepared)
         }
+        Profile::Zscaler(_) => {
+            return Err("a Zscaler profile has no tunnel for the service".into());
+        }
         Profile::FortinetIpsec(p) => {
             let io = |e: std::io::Error| e.to_string();
             let server = ipsec::server_host(&p)?;
@@ -350,6 +356,10 @@ pub fn wait_connected(
 
 /// `polytunnel connect`.
 pub fn run_connect(args: &AuthArgs) -> i32 {
+    // A Zscaler profile only sets this user's proxy: no service involved.
+    if let Some(code) = crate::zscaler::run_connect(args) {
+        return code;
+    }
     // Fail early (before a browser login) if the service is not there.
     if let Err(e) = status() {
         eprintln!("polytunnel: {e}");
@@ -362,6 +372,7 @@ pub fn run_connect(args: &AuthArgs) -> i32 {
             return 1;
         }
     };
+    crate::zscaler::off_for_tunnel(&mut |line| eprintln!("{line}"));
     if let Err(e) = send_connect(connect) {
         eprintln!("polytunnel: {e}");
         return 1;
@@ -385,7 +396,7 @@ pub fn run_connect(args: &AuthArgs) -> i32 {
 
 /// `polytunnel disconnect`.
 pub fn run_disconnect() -> i32 {
-    match disconnect() {
+    match crate::zscaler::disconnect() {
         Ok(()) => {
             println!("Disconnected.");
             0
@@ -502,7 +513,7 @@ pub fn run_update(install: bool) -> i32 {
 
 /// `polytunnel status`.
 pub fn run_status() -> i32 {
-    match status() {
+    match crate::zscaler::with_proxy(status()) {
         Ok(s) => {
             println!("{}", describe(&s));
             0

@@ -32,6 +32,12 @@ pub fn log_dir() -> PathBuf {
         .join(APP_DIR)
 }
 
+/// The record of the system proxy settings a Zscaler connection replaced, in [`log_dir`]: it
+/// belongs to this computer, so it is never in a roaming profile.
+pub fn proxy_journal() -> PathBuf {
+    log_dir().join("proxy-journal.json")
+}
+
 /// The program that opens the window and the tray without a console window: `polytunnelw`
 /// next to this program (Windows), else this program itself.
 pub fn gui_program() -> Option<PathBuf> {
